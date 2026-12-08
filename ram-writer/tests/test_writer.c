@@ -8,6 +8,8 @@ static uint8_t flash[WR_SIZE], sf[256], buffer[WR_BUFFER_SIZE];
 static wr_mailbox m;
 static bool init_ok, wel_fail, ignore_program, ignore_erase, io_fail, busy;
 static bool latch, permanent, busy_after_program, map_ok, map_corrupt;
+static bool buffer_fail, keep_wel;
+static uint32_t buffered_programs;
 static uint32_t map_calls, mapped_reads;
 static uint32_t identity, programs, erases, enables, last_address, max_count;
 
@@ -33,7 +35,7 @@ static void reset(bool fixed4)
     memset(&m,0,sizeof m); memset(buffer,0xff,sizeof buffer);
     memset(flash,0xff,sizeof flash);
     init_ok=true; wel_fail=ignore_program=ignore_erase=io_fail=busy=latch=false;
-    busy_after_program=false;
+    busy_after_program=false; buffer_fail=keep_wel=false; buffered_programs=0;
     map_ok=true; map_corrupt=false; map_calls=mapped_reads=0;
     identity=0x1a35c2; programs=erases=enables=last_address=max_count=0;
     profile(fixed4);
@@ -69,6 +71,21 @@ bool board_transfer(uint8_t cmd,uint32_t addr,uint8_t addrlen,uint8_t dummy,
     assert(cmd==(permanent?0x20:0x21) && write && latch && !len && !(addr&(WR_SECTOR-1)));
     ++erases; if (!ignore_erase) memset(flash+addr,0xff,WR_SECTOR);
     latch=false; return true;
+}
+bool board_program_buffer(uint8_t command,uint32_t offset,
+                          volatile const uint8_t *source,uint32_t length)
+{
+    assert(command==(permanent?0x02:0x12) && latch);
+    assert(length && length<=64 && length<=64-(offset&63) && length<=256-(offset&255));
+    assert(offset<WR_SIZE && length<=WR_SIZE-offset);
+    if (buffer_fail) return false;
+    programs++; buffered_programs++;
+    if (length>max_count) max_count=length;
+    last_address=offset;
+    if (!ignore_program) for (uint32_t i=0;i<length;i++) flash[offset+i]&=source[i];
+    latch=keep_wel;
+    if (busy_after_program) busy=true;
+    return true;
 }
 bool board_map_read(uint8_t opcode)
 {
@@ -169,6 +186,44 @@ int main(void)
     initialize(false); map_corrupt=true;
     assert(run(WR_MAP,0,WR_SIZE)==WR_MISMATCH && m.detail==0x01000007u);
     assert(m.reserved[1]==0 && programs==0 && erases==0 && enables==0);
+    for (unsigned fixed4=0;fixed4<2;fixed4++) {
+        initialize(fixed4!=0);
+        for (unsigned i=0;i<WR_BUFFER_SIZE;i++) buffer[i]=(uint8_t)(i*13+1);
+        assert(run(WR_PROGRAM,0x01000000,WR_BUFFER_SIZE)==WR_DONE);
+        assert(programs==512 && enables==512);
+        initialize(fixed4!=0);
+        for (unsigned i=0;i<WR_BUFFER_SIZE;i++) buffer[i]=(uint8_t)(i*13+1);
+        assert(run(WR_PROGRAM_BUFFERED,0x01000000,WR_BUFFER_SIZE)==WR_DONE);
+        assert(programs==64 && buffered_programs==64 && enables==64 && max_count==64);
+        assert(run(WR_VERIFY,0x01000000,WR_BUFFER_SIZE)==WR_DONE);
+        assert(m.progress==0); /* verify has no write progress */
+        initialize(fixed4!=0);
+        for (unsigned i=0;i<20;i++) buffer[i]=(uint8_t)i;
+        assert(run(WR_PROGRAM_BUFFERED,0x010000ff,20)==WR_DONE);
+        assert(programs==2 && max_count==19 && m.progress==20);
+        initialize(fixed4!=0);
+        buffer[0]=0x13;
+        assert(run(WR_PROGRAM_BUFFERED,WR_SIZE-1,1)==WR_DONE);
+        assert(flash[WR_SIZE-1]==0x13 && programs==1);
+    }
+    initialize(false);
+    for (unsigned i=0;i<66;i++) buffer[i]=(uint8_t)(i+1);
+    assert(run(WR_PROGRAM_BUFFERED,63,66)==WR_DONE && programs==3);
+    assert(flash[62]==0xff && flash[129]==0xff);
+    assert(run(WR_PROGRAM_BUFFERED,WR_SIZE-1,2)==WR_ARGUMENT);
+    assert(run(WR_PROGRAM_BUFFERED,0,WR_BUFFER_SIZE+1)==WR_ARGUMENT);
+    assert(run(WR_PROGRAM_BUFFERED,0,0)==WR_ARGUMENT);
+    initialize(false); flash[31]=0; buffer[31]=1;
+    assert(run(WR_PROGRAM_BUFFERED,0,32)==WR_NEEDS_ERASE && programs==0 && enables==0);
+    initialize(false); buffer[0]=0; buffer_fail=true;
+    assert(run(WR_PROGRAM_BUFFERED,0,1)==WR_IO && programs==0);
+    assert(run(WR_PROGRAM_BUFFERED,0,1)==WR_NOT_READY);
+    initialize(false); buffer[0]=0; keep_wel=true;
+    assert(run(WR_PROGRAM_BUFFERED,0,1)==WR_PROTECTED && programs==1);
+    initialize(false); buffer[0]=0; ignore_program=true;
+    assert(run(WR_PROGRAM_BUFFERED,0,1)==WR_MISMATCH && programs==1);
+    initialize(false); buffer[0]=0; busy_after_program=true;
+    assert(run(WR_PROGRAM_BUFFERED,0,1)==WR_TIMEOUT && programs==1);
     puts("RAM writer fake SPI tests passed");
     return 0;
 }

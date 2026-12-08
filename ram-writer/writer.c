@@ -158,7 +158,7 @@ uint32_t writer_execute(volatile wr_mailbox *m, volatile uint8_t *buffer)
     uint32_t command=m->command, offset=m->offset, length=m->length, result;
     m->detail=0; m->progress=0;
     if (command==WR_INIT) return initialize(m);
-    if (command<WR_ERASE || command>WR_MAP) return WR_ARGUMENT;
+    if (command<WR_ERASE || command>WR_PROGRAM_BUFFERED) return WR_ARGUMENT;
     if (!ready) return WR_NOT_READY;
     if (!length || offset>=WR_SIZE || length>WR_SIZE-offset) return WR_ARGUMENT;
     if (command!=WR_ERASE && command!=WR_MAP && length>WR_BUFFER_SIZE) return WR_ARGUMENT;
@@ -198,15 +198,28 @@ uint32_t writer_execute(volatile wr_mailbox *m, volatile uint8_t *buffer)
     }
     for (uint32_t done=0;done<length;) {
         uint32_t count=length-done, page_left=256-((offset+done)&255u);
-        if (count>8) count=8;
+        bool buffered=command==WR_PROGRAM_BUFFERED;
+        uint32_t limit=buffered ? 64U-((offset+done)&63U) : 8U;
+        if (count>limit) count=limit;
         if (count>page_left) count=page_left;
-        uint64_t data=0;
-        for (uint32_t i=0;i<count;i++) data |= (uint64_t)buffer[done+i]<<(i*8);
         result=enable_write();
         if (result!=WR_DONE) goto failure;
-        if (!transfer(program_opcode,offset+done,4,0,(uint8_t)count,&data,true)) { result=WR_IO; goto failure; }
+        if (buffered) {
+            if (!board_program_buffer(program_opcode,offset+done,buffer+done,count)) {
+                result=WR_IO; goto failure;
+            }
+        } else {
+            uint64_t data=0;
+            for (uint32_t i=0;i<count;i++) data |= (uint64_t)buffer[done+i]<<(i*8);
+            if (!transfer(program_opcode,offset+done,4,0,(uint8_t)count,&data,true)) {
+                result=WR_IO; goto failure;
+            }
+        }
         result=wait_ready(1000);
         if (result!=WR_DONE) goto failure;
+        uint8_t after;
+        if (!status(&after)) { result=WR_IO; goto failure; }
+        if (after & 2U) { result=WR_PROTECTED; goto failure; }
         done+=count; m->progress=done;
     }
     result=read_compare(offset,length,buffer,false,false,m);
@@ -223,7 +236,7 @@ void writer_main(void)
 {
     mailbox.magic=WR_MAGIC; mailbox.version=1;
     mailbox.command=0; mailbox.jedec=0; mailbox.detail=0; mailbox.progress=0;
-    mailbox.reserved[0]=WR_CAP_MAPPED_READ; mailbox.reserved[1]=0;
+    mailbox.reserved[0]=WR_CAP_MAPPED_READ | WR_CAP_BUFFERED_PROGRAM; mailbox.reserved[1]=0;
     __asm__ volatile("dsb sy" ::: "memory");
     mailbox.status=WR_IDLE;
     for (;;) {

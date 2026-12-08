@@ -156,3 +156,55 @@ bool board_read_mapped(uint32_t offset, uint8_t *destination, uint32_t length)
     barrier();
     return true;
 }
+
+
+bool board_program_buffer(uint8_t command, uint32_t offset,
+                          volatile const uint8_t *source, uint32_t length)
+{
+    const uint32_t pending = R_XSPI0_COMSTT_MEMACC_Msk | R_XSPI0_COMSTT_WRBUFNE_Msk;
+    if (source == NULL || length == 0 || length > 64 || offset >= 0x04000000U ||
+        length > 0x04000000U-offset || length > 64U-(offset & 63U) ||
+        (command != 0x02U && command != 0x12U) ||
+        !wait_clear(&R_XSPI0->CDCTL0, R_XSPI0_CDCTL0_TRREQ_Msk) ||
+        !wait_clear(&R_XSPI0->COMSTT, pending))
+        return false;
+
+    /* Standalone 1S-1S-1S writes; do not rely on an inherited memory map. */
+    R_XSPI0->CSSCTL_b.CS0SIZE = 0x3fU;
+    R_XSPI0->LIOCFGCS[0] = 7U << R_XSPI0_LIOCFGCS_CSMIN_Pos;
+    R_XSPI0->CSa[0].CMCFG0 = (3U << R_XSPI0_CSa_CMCFG0_ADDSIZE_Pos) |
+                            (0xf0U << R_XSPI0_CSa_CMCFG0_ADDRPEN_Pos);
+    R_XSPI0->CSa[0].CMCFG2 = (uint32_t)command << 8;
+    R_XSPI0->CMCTL = 0U;
+    /* RZ/T2M supports a 64-byte combiner: MWRSIZE=0x0f, MWRCOMB=1.
+     * WRMD=0 permits feeding the buffer; prefetch remains disabled. */
+    R_XSPI0->BMCFG = R_XSPI0_BMCFG_MWRCOMB_Msk |
+                     (0x0fU << R_XSPI0_BMCFG_MWRSIZE_Pos);
+    R_XSPI0->BMCTL0 = 3U;
+    barrier();
+    uintptr_t address = 0x60000000U+offset;
+    if (((offset | length) & 3U) == 0U) {
+        volatile uint32_t *destination = (volatile uint32_t *)address;
+        for (uint32_t i=0; i<length; i+=4) {
+            uint32_t value=(uint32_t)source[i] | (uint32_t)source[i+1]<<8 |
+                           (uint32_t)source[i+2]<<16 | (uint32_t)source[i+3]<<24;
+            destination[i/4]=value;
+        }
+    } else {
+        volatile uint8_t *destination = (volatile uint8_t *)address;
+        for (uint32_t i=0; i<length; i++) destination[i]=source[i];
+    }
+    __asm__ volatile ("dsb sy" ::: "memory");
+    if (length < 64U) {
+        /* Drain posted bridge writes before requesting a partial-buffer push. */
+        for (uint32_t i=0; i<5; i++) (void)R_XSPI0->COMCFG;
+        R_XSPI0->BMCTL1 = R_XSPI0_BMCTL1_MWRPUSH_Msk;
+    }
+    barrier();
+    /* Completion levels remain reliable if the debugger halted CPU0 during
+     * the transaction: do not require observing a transient MEMACC pulse. */
+    bool complete=wait_clear(&R_XSPI0->COMSTT, pending);
+    R_XSPI0->BMCTL0 = 1U; /* close the mapped write window, even on timeout */
+    barrier();
+    return complete;
+}
