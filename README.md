@@ -6,7 +6,7 @@ OpenOCD and J-Link OB. A Python CLI supports flash identification, read,
 
 ## Status
 
-Experimental. ARM cross-build and 39 Python tests plus a fake-NOR C suite pass.
+Experimental. ARM cross-build and 56 Python tests plus a fake-NOR C suite pass.
 CPU preparation, JEDEC/SFDP probe and a 256-byte read have been reported
 successful on hardware. Erase/program and full-flash reads remain unverified.
 Bulk reads now use a read-only xSPI map and 16 KiB OpenOCD word transfers,
@@ -37,8 +37,11 @@ The existing `ram-writer/build.sh` wrapper and `ram-writer/test.sh` also work.
 
 OpenOCD must support both `jlink` and `armv8r`; the ordinary upstream 0.12.0
 release does not provide `armv8r`. The tested attach setup uses xPack 0.12.0-7.
-Follow the guide for `prepare-cpu`, mandatory OpenOCD restart, probe and backup
-before attempting destructive operations. The tool takes over CPU0 and xSPI0;
+The Python CLI starts OpenOCD, prepares CPU0, restarts the server without a
+board reset, rechecks CPU state and runs the requested operation. It leaves
+CPU0 halted and stops the server afterwards. See the guide for board
+prerequisites and the optional `--external-openocd` diagnostic mode. The tool
+takes over CPU0 and xSPI0;
 it cannot resume the interrupted firmware. It writes raw images and does not
 generate Renesas ROM boot headers.
 
@@ -65,3 +68,30 @@ then reads with CPU0 halted. Output is flushed after each block and progress
 shows transferred bytes, rate and ETA. A failure leaves a clearly reported
 partial file. There is no automatic fallback to direct mode or unmeasured
 speed guarantee. Program/erase still use direct command verification.
+
+## One-command operation
+
+No separate OpenOCD terminal is needed. With CPU1/DMA/watchdogs quiescent and
+CPU0 already in SVC with BTCM enabled:
+
+```sh
+python3 ram-writer/flash_writer.py \
+  --writer build/arm/ram-writer.bin --exclusive-board probe
+```
+
+To erase the covering sectors, write a correctly formed boot image and verify:
+
+```sh
+python3 ram-writer/flash_writer.py \
+  --writer build/arm/ram-writer.bin --exclusive-board \
+  program --offset 0x60000000 --erase image.bin
+```
+
+`--openocd /path/to/openocd` selects the executable. The default append-only
+log is `openocd-rzt2m.log` in the current directory; `--openocd-log` changes it.
+An already running local OpenOCD exposing `rzt2m.cpu0` on the selected Tcl
+port is identified, halted and shut down before starting the managed server.
+Other services/targets are rejected. This automation is covered by real
+subprocess/TCP tests and a dummy/noinit xPack check; the automatic sequence
+still needs validation on the physical board. Firmware `.bin` is unchanged
+by the lifecycle feature and does not need rebuilding for this Python update.

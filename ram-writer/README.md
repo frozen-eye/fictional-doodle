@@ -40,14 +40,12 @@ commands. No cross-compiled model test is run as a host executable.
 1. With board power off, open J9 and connect J10 USB for the onboard J-Link OB.
    Use the IC21/xSPI0 CS0 board routing. Flash RESET0 must be deasserted, and
    flash must be in ordinary SPI instruction mode, awake and not suspended.
-2. Obtain debug access and use a verified board setup to leave CPU0 in SVC
-   (EL1) mode, little-endian, BTCM enabled at `0x00100000`, with SCTLR M/C/I
-   clear. These are prerequisites, not actions performed by this tool. An
-   arbitrary running FSP application normally does not satisfy all of them.
-   No automatic reset/EL2 transition or authentication sequence is supplied.
-   For an already stopped Cortex-R52 in SVC mode, the CP15-only preparation
-   command below can disable MPU/caches before downloading the writer. Do not clear active caches without the appropriate
-   clean/invalidate sequence for the running firmware.
+2. Obtain debug access and leave CPU0 in SVC (EL1) mode, little-endian, with
+   BTCM enabled at `0x00100000`. The default managed mode prepares SCTLR M/C/I
+   automatically and restarts OpenOCD before download. No automatic board
+   reset, EL2 transition, debug authentication, CPU1/DMA or watchdog shutdown
+   is implemented. External-server mode requires the verified manual
+   MPU/cache preparation sequence below.
 3. Keep CPU1 stopped, disable watchdogs, and stop DMA/peripherals that can access xSPI or the
    writer's RAM. The tool takes over CPU0, its BTCM and xSPI0; it cannot resume
    the interrupted application. Hardware breakpoints/watchpoints must be
@@ -59,50 +57,88 @@ flash protocol state or EL2 restrictions; `--exclusive-board` acknowledges
 these board prerequisites. Rejection of a state check must be resolved through
 a board-specific setup, not by bypassing that check.
 
-## Start OpenOCD
+## Managed OpenOCD (default)
 
-Run from the repository root in one terminal:
+The Python CLI starts a local OpenOCD subprocess using the bundled attach-only
+configuration, prepares CPU0 through CP15, shuts down/restarts the server to
+refresh its SCTLR snapshot, rechecks SVC/SCTLR/BTCM, and only then downloads
+the RAM writer and performs the selected operation. CPU0 stays halted across
+the restart; no reset command is issued. It halts CPU0 and stops its server
+after success/error/Ctrl-C where communication permits. No separate terminal
+or manual `prepare-cpu` step is required.
+
+The defaults are `openocd` on PATH, the bundled
+`openocd/rsk-rzt2m-jlink-ob.cfg`, local Tcl port 6666, disabled GDB/Telnet
+listeners, and an append-only `openocd-rzt2m.log` in the current directory.
+Options before the subcommand:
+
+- `--openocd /absolute/path/to/openocd`: executable path only.
+- `--openocd-config /path/to/board.cfg`: custom attach-only configuration;
+  it must not reset/resume the CPU on startup. Its directory is added to the
+  script search path, so relative `source [find ...]` helpers work there.
+- `--openocd-log /path/to/log`: separate log file, never the input/output image.
+- `--server-timeout 15`: bounded startup/shutdown wait in seconds.
+- `--host 127.0.0.1 --port 6666`: local Tcl endpoint. Managed mode only accepts
+  localhost/loopback; use external mode for a remote server.
+
+An existing listener is queried for its OpenOCD version and selected target
+`rzt2m.cpu0`. Only after both checks succeed does the script halt that target
+and send `shutdown`; it waits for the port to close before launching its own
+server. Unknown services/targets are left running. Newly launched servers
+must also return a per-invocation session marker before use. Cleanup uses
+`shutdown`, with terminate/kill only as a timeout fallback for the exact child
+created by this invocation. There is no global process-name/PID killing.
+
+The existing CP15 preparation and subsequent manual probe were reported
+successful on RSK+RZ/T2M. The new automation passed real TCP/subprocess fixture
+tests and an actual xPack OpenOCD dummy/noinit lifecycle check without USB.
+Full automatic board operation is still unverified. If a custom configuration
+restores M/C/I during shutdown, preparation is retried once; persistent state
+restoration or any other preflight failure stops before RAM/flash access.
+
+Close other probe applications first. USB access requires appropriate
+udev/Windows driver setup; WSL needs USB forwarding. Do not use another debug
+client concurrently. The script does not reset or restore the interrupted
+firmware. A power cycle is required before normal boot after the operation.
+
+## External/manual OpenOCD
+
+Use `--external-openocd` to preserve an externally controlled server or connect
+to a remote host. This mode does not start/stop/restart OpenOCD or implicitly
+prepare CPU0. The strict startup checks still apply.
+
+Start the server manually in one terminal:
 
 ```sh
 openocd -s ram-writer/openocd -f rsk-rzt2m-jlink-ob.cfg
 ```
 
-Close other probe applications first. USB access requires the appropriate
-udev/Windows driver setup; WSL needs USB forwarding. The configuration selects
-CPU0 on AP1, SWD at 1 MHz, and does not reset or halt automatically. Tcl RPC
-port 6666 must be reachable by the local client. Keep it restricted to trusted
-local connections. GDB is not required.
-
-## Prepare CPU0 when MPU/caches are enabled
-
-With OpenOCD running and exclusive board prerequisites satisfied:
+Prepare CPU0 if SCTLR M/C/I is enabled:
 
 ```sh
-python3 ram-writer/flash_writer.py --host 127.0.0.1 \
-  --exclusive-board prepare-cpu
+python3 ram-writer/flash_writer.py --external-openocd \
+  --host 127.0.0.1 --exclusive-board prepare-cpu
 ```
 
-This command requires no writer binary. It checks SVC and Cortex-R52 MIDR,
-discovers bounded cache geometry through CLIDR/CCSIDR, issues DCCISW and
-explicit barriers, clears only SCTLR M/C/I, invalidates the instruction cache
-and branch predictor, and checks SCTLR readback. It preserves unrelated SCTLR
-bits and CSSELR. Cortex-R52 D-cache is write-through; barriers still drain
-buffered stores and maintenance removes stale lines. CPU0 stays halted: no
-firmware instruction, RAM download or flash operation is requested.
+This CP15-only command checks SVC/MIDR and bounded CLIDR/CCSIDR geometry,
+cleans/invalidates by set/way, issues explicit barriers, disables SCTLR M/C/I,
+invalidates instruction/branch state, and verifies readback. It never requests
+RAM transfers, flash commands or firmware execution. Cortex-R52 D-cache is
+write-through; barriers drain buffered stores and maintenance discards stale
+contents. On the reported board, SCTLR changed from `0x30c5183d` to `0x30c50838`.
 
-**After success, stop OpenOCD with Ctrl-C and start it again with the same
-configuration, without resetting or power-cycling the board.** Do not resume
-application firmware. OpenOCD caches SCTLR at debug entry; a fresh server is
-needed to capture the prepared state before memory downloads/resume. The
-writer startup checks remain mandatory. If restart restores the old state,
-run preparation again in that fresh session and restart once more; a failed
-preflight must never be bypassed.
+After success, stop that external server with Ctrl-C and start it again with
+the same configuration, without resetting or power-cycling the board. Do not
+resume application firmware: OpenOCD must capture the prepared SCTLR snapshot.
+Then run the operation with the external flag:
 
-The preparation sequence is source-reviewed, fake-transport tested and
-reported successful on RSK+RZ/T2M: SCTLR changed from 0x30c5183d to
-0x30c50838, and a subsequent probe succeeded after restarting OpenOCD. If any CP15 operation fails, stop and
-inspect the log. Partial preparation is not rolled back; leave CPU0 halted.
-Power-cycle to abandon the session and return to normal board startup.
+```sh
+python3 ram-writer/flash_writer.py --external-openocd \
+  --writer ram-writer/build/ram-writer.bin --exclusive-board probe
+```
+
+In managed mode, `prepare-cpu` performs this restart automatically and exits
+without downloading an image. All remaining examples use managed mode.
 
 ## Probe and save a backup
 
@@ -117,7 +153,8 @@ python3 ram-writer/flash_writer.py \
   read --offset 0x60000000 --length 0x04000000 backup.bin
 ```
 
-Each invocation downloads a fresh RAM writer and initializes the controller.
+Each managed invocation prepares CPU0/restarts OpenOCD, downloads a fresh RAM
+writer and initializes the controller.
 This changes RAM and peripheral state even for probe/read. A probe checks the
 exact JEDEC identity and SFDP command/geometry profile. Unknown profiles return
 `WR_SFDP` before any erase or program; they need actual SFDP evidence and a
