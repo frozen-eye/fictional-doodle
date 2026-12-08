@@ -6,9 +6,11 @@ OpenOCD and J-Link OB. A Python CLI supports flash identification, read,
 
 ## Status
 
-Experimental. ARM cross-build and 66 Python tests plus a fake-NOR C suite pass.
+Experimental. ARM cross-build and 71 Python tests plus a fake-NOR C suite pass.
 CPU preparation, JEDEC/SFDP probe and a 256-byte read have been reported
-successful on hardware. Erase/program and full-flash reads remain unverified.
+successful on hardware. The user completed buffered erase/program of a 42,060-byte
+image; subsequent read-only verification matched the complete image. Full-flash
+reads remain unverified.
 Bulk reads now use a read-only xSPI map and 16 KiB OpenOCD word transfers,
 with incremental output and progress/rate reporting. This new mapped path
 needs hardware validation; direct SPI reads remain available for comparison.
@@ -129,7 +131,9 @@ Bit-transition preflight, WREN/WEL, bounded bridge/WIP waits and direct byte
 verification remain mandatory. No uncertain write is retried in another mode.
 
 The fake-NOR suite proves 64 rather than 512 program/WREN cycles for 4 KiB,
-including partial/unaligned blocks and >16 MiB addresses. Buffered hardware
-programming has not yet been run. The new image passed a non-mutating
-4 KiB backup read, but write throughput has not been measured on the board.
+including partial/unaligned blocks and >16 MiB addresses. The user completed
+buffered programming of 42,060 bytes and subsequent read-only verification
+matched the image. With aligned word uploads and combined Tcl polling, this
+verification measured 11.3 KiB/s (about 3.6 seconds), versus the earlier reported
+0.3 KiB/s. Programming throughput with the new host transport is not yet measured.
 Reference: [Renesas QSPI write limits](https://renesas.github.io/rzt-fsp/group___x_s_p_i___q_s_p_i.html).

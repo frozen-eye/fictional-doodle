@@ -45,7 +45,7 @@ class ProgressTests(unittest.TestCase):
         c = FakeConnection([busy, mailbox(fw.DONE)])
         updates = []
         fw.Writer(c).request(3, 0, 4096, progress=updates.append)
-        self.assertIn("write_memory 0x10d020 32 {0}", c.commands)
+        self.assertTrue(any("write_memory 0x10d020 32 {0}" in command for command in c.commands))
         self.assertEqual(updates, [4095, 4096])
 
     @patch.object(fw.time, "sleep")

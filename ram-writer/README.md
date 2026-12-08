@@ -370,7 +370,21 @@ On the model, aligned 4 KiB needs 64 program cycles instead of 512, and a
 not a measured hardware throughput multiplier. The ARM image cross-builds
 and fake-NOR tests pass including ignored/protected writes, WEL not consumed,
 bridge failure, WIP timeout, unaligned boundaries, last flash byte and both
-SFDP addressing profiles. Hardware programming remains unverified: the
-new image passed a 4 KiB direct backup read, but no hardware program/erase
-was performed during this feature implementation. Confirm the exact test
-payload and target before executing a hardware write benchmark.
+SFDP addressing profiles. The user subsequently completed buffered erase/program
+of a 42,060-byte image. A read-only verification matched the entire image.
+
+### Host transport performance
+
+Aligned staging uploads now use bounded 32-bit OpenOCD writes, with exact byte
+writes for unaligned edges. On the board, uploading 4 KiB to staging RAM took
+0.163 seconds versus 13.606 seconds with byte writes; RAM readback matched.
+Request publication/resume and halt/mailbox-read/conditional-resume each use
+one Tcl RPC. Only a valid BUSY mailbox resumes; errors and completion stay
+halted. Poll intervals increase from 50 ms to 250 ms to give the CPU more
+running time. Timeouts explicitly halt a resumed BUSY operation.
+
+Full read-only verification of the 42,060-byte image measured 11.3 KiB/s
+(about 3.6 seconds), versus the previous reported 0.3 KiB/s. This is a host-only
+change and does not require rebuilding an already buffered-capable ARM image.
+The SPI protocol and 64-byte program-command limit are unchanged. Whole-image
+programming speed with this transport has not yet been measured.

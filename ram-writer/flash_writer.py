@@ -86,8 +86,8 @@ class TclConnection:
         # OpenOCD may close the socket without replying to shutdown.
         self.sock.sendall(b"shutdown\x1a")
 
-    def words(self, address, count):
-        result = self.command(f"read_memory {address:#x} 32 {count}")
+    @staticmethod
+    def parse_words(result, count):
         try:
             values = [int(x, 0) for x in result.split()]
         except ValueError as exc:
@@ -98,11 +98,34 @@ class TclConnection:
             raise WriterError("short OpenOCD memory reply")
         return values
 
+    def words(self, address, count):
+        return self.parse_words(self.command(f"read_memory {address:#x} 32 {count}"), count)
+
+    def poll_mailbox(self):
+        # Resume valid BUSY work before the reply travels back to Python.
+        # Unknown identity, idle, completion and failures remain halted.
+        script = (f"halt; set __fw_mailbox [read_memory {MAILBOX:#x} 32 16]; "
+                  f"if {{[llength $__fw_mailbox] == 16 && [lindex $__fw_mailbox 0] == {MAGIC} && "
+                  "[lindex $__fw_mailbox 1] == 1 && [lindex $__fw_mailbox 3] == 1} {resume}; "
+                  "set __fw_mailbox")
+        return self.parse_words(self.command(script), 16)
+
     def write(self, address, data):
-        # No filenames enter Tcl. Small batches avoid excessively long Tcl lines.
-        for start in range(0, len(data), 256):
-            block = data[start:start + 256]
-            self.command(f"write_memory {address + start:#x} 8 {{" + " ".join(str(x) for x in block) + "}")
+        # At most 256 words/request keeps input below the Tcl line limit.
+        # Exact byte writes handle only unaligned heads and partial tails.
+        position = 0
+        while position < len(data):
+            current = address+position
+            remaining = len(data)-position
+            if current % 4 == 0 and remaining >= 4:
+                count = min(256, remaining//4)
+                values = struct.unpack_from(f"<{count}I", data, position)
+                self.command(f"write_memory {current:#x} 32 {{" + " ".join(str(x) for x in values) + "}")
+                position += count*4
+            else:
+                count = min(remaining, 4-current%4)
+                self.command(f"write_memory {current:#x} 8 {{" + " ".join(str(x) for x in data[position:position+count]) + "}")
+                position += count
 
     def read(self, address, length):
         """Use aligned 32-bit bursts, with byte reads only at unaligned edges."""
@@ -461,17 +484,18 @@ class Writer:
             if len(data) != length or length > CHUNK:
                 raise WriterError("invalid staging buffer length")
             c.write(BUFFER, data)
-        # Writer is halted, so publish parameters before BUSY atomically.
-        words = [command, BUSY, offset, length]
+        publication = []
         if progress:
-            c.command(f"write_memory {MAILBOX+32:#x} 32 {{0}}")
-        c.command(f"write_memory {MAILBOX + 8:#x} 32 {{" + " ".join(str(v) for v in words) + "}")
-        c.command("resume")
-        deadline = time.monotonic() + self.timeout
+            publication.append(f"write_memory {MAILBOX+32:#x} 32 {{0}}")
+        words = [command, BUSY, offset, length]
+        publication.append(f"write_memory {MAILBOX+8:#x} 32 {{" + " ".join(str(v) for v in words) + "}")
+        publication.append("resume")
+        c.command("; ".join(publication))
+        deadline = time.monotonic()+self.timeout
+        interval = 0.05
         while True:
-            time.sleep(0.01)
-            c.command("halt")
-            result = c.words(MAILBOX, 16)
+            time.sleep(interval)
+            result = c.poll_mailbox()
             if result[:2] != [MAGIC, 1]:
                 raise WriterError("RAM writer mailbox identity changed")
             status = result[3]
@@ -484,8 +508,10 @@ class Writer:
             if progress:
                 progress(min(result[8], max(0, length-1)))
             if time.monotonic() >= deadline:
+                # A valid BUSY poll already resumed the CPU; stop it on timeout.
+                c.command("halt")
                 raise WriterError(f"RAM writer command {command} timeout at offset {offset:#x}; CPU0 left halted")
-            c.command("resume")
+            interval = min(interval*2, 0.25)
 
     def read_blocks(self, offset, length, mode="mapped"):
         offset = flash_range(offset, length)

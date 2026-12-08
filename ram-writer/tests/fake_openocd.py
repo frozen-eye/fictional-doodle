@@ -56,9 +56,26 @@ while True:
                 prefix = "if {[catch {"
                 assert text.startswith(prefix), text
                 command = text[len(prefix):text.index("} __fw_result]")]
-                state["events"].append([state["starts"], command])
+                compound = "; " in command
+                state["events"].append([state["starts"], ("RPC: " if compound else "")+command])
                 error, result = False, ""
-                if command == "version":
+                if command.startswith("halt; set __fw_mailbox "):
+                    state["events"].append([state["starts"], "halt"])
+                    result = " ".join(str(value) for value in mailbox)
+                    if len(mailbox)==16 and mailbox[:2]==[0x525a4657,1] and mailbox[3]==1:
+                        state["events"].append([state["starts"], "resume"])
+                        mailbox[3]=2
+                elif compound and command.startswith("write_memory "):
+                    for part in command.split("; "):
+                        state["events"].append([state["starts"], part])
+                        if part == "resume":
+                            mailbox[3]=2; mailbox[6]=0xc2351a
+                        else:
+                            address = int(part.split()[1],0)
+                            values = [int(value) for value in part.split("{",1)[1].rstrip("}").split()]
+                            if address == 0x0010d008: mailbox[2:6]=values
+                            elif address == 0x0010d020: mailbox[8]=values[0]
+                elif command == "version":
                     result = state.get("version", "Open On-Chip Debugger fake")
                 elif command == "set __ram_writer_session":
                     result = state.get("token_override", token)

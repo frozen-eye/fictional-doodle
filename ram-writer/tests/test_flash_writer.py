@@ -24,6 +24,12 @@ class FakeConnection:
     def write(self, address, data):
         self.writes.append((address, data))
 
+    def poll_mailbox(self):
+        result = next(self.replies)
+        running = result[:2] == [fw.MAGIC, 1] and result[3] == fw.BUSY
+        self.commands.append("poll_busy" if running else "poll_halted")
+        return result
+
 
 def mailbox(status, detail=0):
     return [fw.MAGIC, 1, 0, status, 0, 0, 0xC2351A, detail] + [0] * 8
@@ -46,15 +52,15 @@ class WriterTests(unittest.TestCase):
         writer.request(3, 0x1000, 3, b"abc")
         self.assertEqual(c.writes, [(fw.BUFFER, b"abc")])
         self.assertEqual(c.commands, [
-            "write_memory 0x10d008 32 {3 1 4096 3}",
-            "resume", "halt", "resume", "halt"])
+            "write_memory 0x10d008 32 {3 1 4096 3}; resume",
+            "poll_busy", "poll_halted"])
 
     @patch.object(fw.time, "sleep")
     def test_failure_leaves_cpu_halted(self, unused):
         c = FakeConnection([mailbox(0x103, 0x2000)])
         with self.assertRaisesRegex(fw.WriterError, "0x103.*0x2000"):
             fw.Writer(c).request(2, 0x2000, 4096)
-        self.assertEqual(c.commands[-1], "halt")
+        self.assertEqual(c.commands[-1], "poll_halted")
 
     @patch.object(fw.time, "sleep")
     @patch.object(fw.time, "monotonic", side_effect=[0, 31])
@@ -142,8 +148,8 @@ class WriterTests(unittest.TestCase):
         fw.Writer(c).start(b"image")
         self.assertEqual(c.writes, [(fw.IMAGE, b"image"), (fw.MAILBOX, bytes(64))])
         self.assertIn("resume 0x102000", c.commands)
-        self.assertEqual(c.commands[-1], "halt")
-        self.assertIn("write_memory 0x10d008 32 {1 1 0 0}", c.commands)
+        self.assertEqual(c.commands[-1], "poll_halted")
+        self.assertIn("write_memory 0x10d008 32 {1 1 0 0}; resume", c.commands)
 
 
 class FakeSocket:
