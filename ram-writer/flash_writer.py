@@ -19,6 +19,7 @@ BUFFER = 0x0010E000
 CHUNK = 4096
 READ_BLOCK = 16384
 CAP_MAPPED_READ = 1
+CAP_BUFFERED_PROGRAM = 2
 SIZE = 0x04000000
 BASE = 0x60000000
 MAGIC = 0x525A4657
@@ -539,6 +540,16 @@ class Writer:
             raise
         return completed
 
+    def program_command(self, mode):
+        if mode == "direct":
+            return 3
+        if mode != "buffered":
+            raise WriterError("unknown program mode")
+        if not self.capabilities & CAP_BUFFERED_PROGRAM:
+            raise WriterError("writer image lacks 64-byte buffered programming; rebuild ram-writer.bin "
+                              "or select program --program-mode direct. No erase was started.")
+        return 7
+
     def erase(self, offset, length, progress=None):
         offset = flash_range(offset, length)
         if (offset | length) & (CHUNK-1):
@@ -598,6 +609,8 @@ def main(argv=None):
             sub.add_argument("--read-mode", choices=("mapped", "direct"), default="mapped",
                              help="mapped: bulk read with CPU0 halted (default); direct: conservative SPI commands")
         if name == "program":
+            sub.add_argument("--program-mode", choices=("buffered", "direct"), default="buffered",
+                             help="buffered: <=64-byte bridge writes (default); direct: legacy <=8-byte writes")
             sub.add_argument("--erase", action="store_true", help="erase covering sectors first; offset must be 4 KiB aligned, final sector tail is erased")
     args = parser.parse_args(argv)
     c = None
@@ -661,12 +674,17 @@ def main(argv=None):
             writer.read_to_file(args.file, offset, length, args.read_mode, progress.update)
         else:
             if args.operation == "program":
+                phase = "program setup"
+                program_command = writer.program_command(args.program_mode)
+                maximum = 64 if program_command == 7 else 8
+                print(f"Program mode: {args.program_mode}, SPI 1S-1S-1S, up to {maximum} bytes/command",
+                      file=sys.stderr, flush=True)
                 if args.erase:
                     phase = "erase"
                     erase_length = (length+CHUNK-1)//CHUNK*CHUNK
                     writer.erase(offset, erase_length, OperationProgress(erase_length, "Erase").update)
                 phase = "program"
-                writer.transfer(3, offset, payload, progress=OperationProgress(length, "Program").update)
+                writer.transfer(program_command, offset, payload, progress=OperationProgress(length, "Program").update)
             phase = "verify"
             writer.transfer(4, offset, payload, progress=OperationProgress(length, "Verify").update)
         print("OK; CPU0 halted. Power-cycle before normal boot.")

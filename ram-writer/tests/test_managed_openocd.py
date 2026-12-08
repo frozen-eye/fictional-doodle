@@ -173,7 +173,28 @@ class ProcessLifecycleTests(unittest.TestCase):
         result, _, err = self.run_main("program", ["--offset", "0x60000000", "--erase", str(payload)])
         self.assertEqual(result, 0, err)
         requests = [command for _, command in self.state()["events"] if command.startswith("write_memory 0x10d008")]
-        self.assertEqual([int(command.split("{")[1].split()[0]) for command in requests], [1, 2, 3, 4])
+        self.assertEqual([int(command.split("{")[1].split()[0]) for command in requests], [1, 2, 7, 4])
+        self.assert_port_closed()
+
+    def test_old_firmware_is_rejected_before_erase(self):
+        self.config.write_text(json.dumps({"capabilities": 0}))
+        payload = self.root / "application.bin"
+        payload.write_bytes(bytes(range(256)))
+        result, _, err = self.run_main("program", ["--offset", "0", "--erase", str(payload)])
+        self.assertEqual(result, 1)
+        self.assertIn("rebuild ram-writer.bin", err)
+        requests = [command for _, command in self.state()["events"] if command.startswith("write_memory 0x10d008")]
+        self.assertEqual(len(requests), 1)  # initialization only, no erase
+        self.assert_port_closed()
+
+    def test_direct_program_mode_remains_available(self):
+        self.config.write_text(json.dumps({"capabilities": 0}))
+        payload = self.root / "application.bin"
+        payload.write_bytes(bytes(range(256)))
+        result, _, err = self.run_main("program", ["--offset", "0", "--program-mode", "direct", str(payload)])
+        self.assertEqual(result, 0, err)
+        requests = [command for _, command in self.state()["events"] if command.startswith("write_memory 0x10d008")]
+        self.assertEqual([int(command.split("{")[1].split()[0]) for command in requests], [1, 3, 4])
         self.assert_port_closed()
 
     def test_startup_exit_and_timeout_cleanup(self):

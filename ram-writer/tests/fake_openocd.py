@@ -90,6 +90,7 @@ while True:
                         mailbox[2:6] = words
                 elif command == "resume 0x102000":
                     mailbox = [0x525a4657, 1, 0, 0, 0, 0, 0, 0]+[0]*8
+                    mailbox[9] = state.get("capabilities", 3)
                 elif command == "resume":
                     mailbox[3] = 2
                     mailbox[6] = 0xc2351a
