@@ -7,7 +7,8 @@
 static uint8_t flash[WR_SIZE], sf[256], buffer[WR_BUFFER_SIZE];
 static wr_mailbox m;
 static bool init_ok, wel_fail, ignore_program, ignore_erase, io_fail, busy;
-static bool latch, permanent, busy_after_program;
+static bool latch, permanent, busy_after_program, map_ok, map_corrupt;
+static uint32_t map_calls, mapped_reads;
 static uint32_t identity, programs, erases, enables, last_address, max_count;
 
 static void put32(uint8_t *p, uint32_t v)
@@ -33,6 +34,7 @@ static void reset(bool fixed4)
     memset(flash,0xff,sizeof flash);
     init_ok=true; wel_fail=ignore_program=ignore_erase=io_fail=busy=latch=false;
     busy_after_program=false;
+    map_ok=true; map_corrupt=false; map_calls=mapped_reads=0;
     identity=0x1a35c2; programs=erases=enables=last_address=max_count=0;
     profile(fixed4);
 }
@@ -67,6 +69,20 @@ bool board_transfer(uint8_t cmd,uint32_t addr,uint8_t addrlen,uint8_t dummy,
     assert(cmd==(permanent?0x20:0x21) && write && latch && !len && !(addr&(WR_SECTOR-1)));
     ++erases; if (!ignore_erase) memset(flash+addr,0xff,WR_SECTOR);
     latch=false; return true;
+}
+bool board_map_read(uint8_t opcode)
+{
+    assert(opcode==(permanent?0x03:0x13));
+    ++map_calls;
+    return map_ok;
+}
+bool board_read_mapped(uint32_t offset,uint8_t *destination,uint32_t length)
+{
+    assert(map_calls && length<=32 && offset<WR_SIZE && length<=WR_SIZE-offset);
+    ++mapped_reads;
+    memcpy(destination,flash+offset,length);
+    if (map_corrupt && offset==0x01000000u) destination[7]^=1;
+    return true;
 }
 static uint32_t run(uint32_t cmd,uint32_t offset,uint32_t len)
 {
@@ -137,6 +153,22 @@ int main(void)
     assert(run(WR_READ,0,1)==WR_NOT_READY);
     reset(false); busy=true; assert(run(WR_INIT,0,0)==WR_TIMEOUT);
     initialize(false); io_fail=true; assert(run(WR_READ,0,1)==WR_IO);
+    for (unsigned fixed4=0;fixed4<2;fixed4++) {
+        initialize(fixed4!=0);
+        flash[0]=0x42; flash[0x01000007]=0x5a; flash[WR_SIZE-1]=0x81;
+        assert(run(WR_MAP,0,WR_SIZE)==WR_DONE);
+        assert(m.reserved[1]==0x60000000u && map_calls==1 && mapped_reads==6);
+        assert(programs==0 && erases==0 && enables==0);
+        assert(run(WR_MAP,WR_SIZE-1,1)==WR_DONE);
+        assert(run(WR_MAP,WR_SIZE-1,2)==WR_ARGUMENT);
+        assert(run(WR_MAP,0,0)==WR_ARGUMENT);
+        assert(run(WR_MAP,0,UINT32_MAX)==WR_ARGUMENT);
+    }
+    initialize(false); map_ok=false;
+    assert(run(WR_MAP,0,WR_SIZE)==WR_IO && m.reserved[1]==0);
+    initialize(false); map_corrupt=true;
+    assert(run(WR_MAP,0,WR_SIZE)==WR_MISMATCH && m.detail==0x01000007u);
+    assert(m.reserved[1]==0 && programs==0 && erases==0 && enables==0);
     puts("RAM writer fake SPI tests passed");
     return 0;
 }

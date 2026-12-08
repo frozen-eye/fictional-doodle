@@ -122,3 +122,37 @@ bool board_transfer(uint8_t command, uint32_t address, uint8_t address_length,
     }
     return false;
 }
+
+bool board_map_read(uint8_t read_opcode)
+{
+    if ((read_opcode != 0x03U && read_opcode != 0x13U) ||
+        !wait_clear(&R_XSPI0->CDCTL0, R_XSPI0_CDCTL0_TRREQ_Msk) ||
+        !wait_clear(&R_XSPI0->COMSTT, R_XSPI0_COMSTT_MEMACC_Msk |
+                                        R_XSPI0_COMSTT_WRBUFNE_Msk))
+        return false;
+    R_XSPI0->CSSCTL_b.CS0SIZE = 0x3fU; /* 64 MiB */
+    R_XSPI0->LIOCFGCS[0] = 7U << R_XSPI0_LIOCFGCS_CSMIN_Pos;
+    /* SPI format, four address bytes; zero the mapped bus-address high nibble.
+     * SPI command bytes occupy RDCMD[15:8] in this format. */
+    R_XSPI0->CSa[0].CMCFG0 = (3U << R_XSPI0_CSa_CMCFG0_ADDSIZE_Pos) |
+                            (0xf0U << R_XSPI0_CSa_CMCFG0_ADDRPEN_Pos);
+    R_XSPI0->CSa[0].CMCFG1 = (uint32_t)read_opcode << 8;
+    R_XSPI0->CSa[0].CMCFG2 = 0U;
+    R_XSPI0->CMCTL = 0U; /* no XIP continuation state */
+    R_XSPI0->BMCFG = 0U; /* no prefetch or write combining */
+    R_XSPI0->BMCTL0 = 1U; /* CS0 read-only, CS1 disabled */
+    R_XSPI0->BMCTL1 = R_XSPI0_BMCTL1_PBUFCLR_Msk;
+    barrier();
+    return wait_clear(&R_XSPI0->BMCTL1, R_XSPI0_BMCTL1_PBUFCLR_Msk);
+}
+
+bool board_read_mapped(uint32_t offset, uint8_t *destination, uint32_t length)
+{
+    if (destination == NULL || offset > 0x04000000U ||
+        length > 0x04000000U - offset)
+        return false;
+    volatile const uint8_t *source = (volatile const uint8_t *)(uintptr_t)(0x60000000U + offset);
+    for (uint32_t i = 0; i < length; ++i) destination[i] = source[i];
+    barrier();
+    return true;
+}

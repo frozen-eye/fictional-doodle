@@ -125,18 +125,50 @@ static uint32_t read_compare(uint32_t offset, uint32_t length,
     }
     return WR_DONE;
 }
+/* Compare the exact requested edges and address-boundary samples with the
+ * independent direct-command path before exposing the map to the host. */
+static uint32_t validate_map(uint32_t offset, uint32_t length, volatile wr_mailbox *m)
+{
+    if (!board_map_read(read_opcode)) return WR_IO;
+    const uint32_t samples[] = {0, 0x00fffff0u, 0x01000000u, WR_SIZE-32u, offset,
+                               offset + length - (length > 32 ? 32 : length)};
+    for (uint32_t n=0; n<sizeof(samples)/sizeof(samples[0]); n++) {
+        uint32_t count=WR_SIZE-samples[n];
+        if (count>32) count=32;
+        uint8_t mapped[32];
+        if (!board_read_mapped(samples[n],mapped,count)) return WR_IO;
+        for (uint32_t done=0; done<count;) {
+            uint8_t size=count-done>8 ? 8 : (uint8_t)(count-done);
+            uint64_t data=0;
+            if (!transfer(read_opcode,samples[n]+done,4,0,size,&data,false)) return WR_IO;
+            for (uint8_t i=0; i<size; i++) {
+                if (mapped[done+i]!=(uint8_t)(data>>(i*8))) {
+                    m->detail=samples[n]+done+i;
+                    return WR_MISMATCH;
+                }
+            }
+            done+=size;
+        }
+    }
+    m->reserved[1]=0x60000000u;
+    return WR_DONE;
+}
 uint32_t writer_execute(volatile wr_mailbox *m, volatile uint8_t *buffer)
 {
     uint32_t command=m->command, offset=m->offset, length=m->length, result;
     m->detail=0; m->progress=0;
     if (command==WR_INIT) return initialize(m);
-    if (command<WR_ERASE || command>WR_READ) return WR_ARGUMENT;
+    if (command<WR_ERASE || command>WR_MAP) return WR_ARGUMENT;
     if (!ready) return WR_NOT_READY;
     if (!length || offset>=WR_SIZE || length>WR_SIZE-offset) return WR_ARGUMENT;
-    if (command!=WR_ERASE && length>WR_BUFFER_SIZE) return WR_ARGUMENT;
+    if (command!=WR_ERASE && command!=WR_MAP && length>WR_BUFFER_SIZE) return WR_ARGUMENT;
     if (command==WR_ERASE && ((offset | length) & (WR_SECTOR-1))) return WR_ARGUMENT;
     result=wait_ready(100000);
     if (result!=WR_DONE) { ready=false; return result; }
+    if (command==WR_MAP) {
+        m->reserved[1]=0;
+        return validate_map(offset,length,m);
+    }
     if (command==WR_READ || command==WR_VERIFY)
         return read_compare(offset,length,buffer,command==WR_READ,false,m);
     if (command==WR_ERASE) {
@@ -191,6 +223,7 @@ void writer_main(void)
 {
     mailbox.magic=WR_MAGIC; mailbox.version=1;
     mailbox.command=0; mailbox.jedec=0; mailbox.detail=0; mailbox.progress=0;
+    mailbox.reserved[0]=WR_CAP_MAPPED_READ; mailbox.reserved[1]=0;
     __asm__ volatile("dsb sy" ::: "memory");
     mailbox.status=WR_IDLE;
     for (;;) {
