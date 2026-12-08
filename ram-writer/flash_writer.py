@@ -4,12 +4,16 @@ import argparse
 import math
 import pathlib
 import socket
+import struct
+import sys
 import time
 
 IMAGE = 0x00102000
 MAILBOX = 0x0010D000
 BUFFER = 0x0010E000
 CHUNK = 4096
+READ_BLOCK = 16384
+CAP_MAPPED_READ = 1
 SIZE = 0x04000000
 BASE = 0x60000000
 MAGIC = 0x525A4657
@@ -35,6 +39,7 @@ def flash_range(offset, length):
 class TclConnection:
     def __init__(self, host, port):
         self.sock = socket.create_connection((host, port), timeout=5)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.pending = b""
 
     def close(self):
@@ -61,6 +66,8 @@ class TclConnection:
             values = [int(x, 0) for x in result.split()]
         except ValueError as exc:
             raise WriterError("invalid OpenOCD memory reply: " + result) from exc
+        if any(value < 0 or value > 0xffffffff for value in values):
+            raise WriterError("invalid OpenOCD word value")
         if len(values) != count:
             raise WriterError("short OpenOCD memory reply")
         return values
@@ -72,18 +79,44 @@ class TclConnection:
             self.command(f"write_memory {address + start:#x} 8 {{" + " ".join(str(x) for x in block) + "}")
 
     def read(self, address, length):
+        """Use aligned 32-bit bursts, with byte reads only at unaligned edges."""
         result = bytearray()
-        for start in range(0, length, 256):
-            count = min(256, length - start)
-            values = self.command(f"read_memory {address + start:#x} 8 {count}")
-            try:
-                block = bytes(int(x, 0) for x in values.split())
-            except ValueError as exc:
-                raise WriterError("invalid OpenOCD byte reply") from exc
-            if len(block) != count:
-                raise WriterError("short OpenOCD byte reply")
-            result.extend(block)
+        while len(result) < length:
+            current = address + len(result)
+            remaining = length - len(result)
+            if current % 4 == 0 and remaining >= 4:
+                count = min(READ_BLOCK // 4, remaining // 4)
+                values = self.words(current, count)
+                result.extend(struct.pack(f"<{count}I", *values))
+            else:
+                count = min(remaining, 4 - current % 4)
+                raw = self.command(f"read_memory {current:#x} 8 {count}")
+                try:
+                    block = bytes(int(x, 0) for x in raw.split())
+                except ValueError as exc:
+                    raise WriterError("invalid OpenOCD byte reply") from exc
+                if len(block) != count:
+                    raise WriterError("short OpenOCD byte reply")
+                result.extend(block)
         return bytes(result)
+
+
+class ReadProgress:
+    def __init__(self, total):
+        self.total = total
+        self.started = time.monotonic()
+        self.last = -math.inf
+
+    def update(self, completed):
+        now = time.monotonic()
+        if now - self.last < 1 and completed != self.total:
+            return
+        self.last = now
+        elapsed = max(now - self.started, 1e-9)
+        rate = completed / elapsed
+        eta = f"{(self.total-completed)/rate:.0f}s" if rate else "--"
+        print(f"Read {completed}/{self.total} bytes ({completed/self.total:.1%}), "
+              f"{rate/1024:.1f} KiB/s, ETA {eta}", file=sys.stderr, flush=True)
 
 
 def cache_operands(level, ccsidr):
@@ -104,6 +137,7 @@ class Writer:
     def __init__(self, connection, timeout=30):
         self.connection = connection
         self.timeout = timeout
+        self.capabilities = 0
 
     def prepare_cpu(self):
         """CP15-only takeover. Restart OpenOCD before any RAM transfer/resume."""
@@ -186,6 +220,7 @@ class Writer:
             if time.monotonic() >= deadline:
                 raise WriterError("RAM writer startup timeout; CPU0 left halted")
             c.command("resume")
+        self.capabilities = words[9]
         self.request(1, 0, 0)
 
     def request(self, command, offset, length, data=None):
@@ -213,6 +248,59 @@ class Writer:
             if time.monotonic() >= deadline:
                 raise WriterError("RAM writer operation timeout; CPU0 left halted")
             c.command("resume")
+
+    def read_blocks(self, offset, length, mode="mapped"):
+        offset = flash_range(offset, length)
+        if mode not in ("mapped", "direct"):
+            raise WriterError("unknown read mode")
+        if mode == "mapped":
+            if not self.capabilities & CAP_MAPPED_READ:
+                raise WriterError("writer image lacks mapped-read support; rebuild ram-writer.bin "
+                                  "or select read --read-mode direct")
+            result = self.request(6, offset, length)
+            if result[10] != BASE:
+                raise WriterError("invalid mapped-read base returned by RAM writer")
+        # Setup runs before opening/truncating the output. Mapping is enabled
+        # and validated once; CPU0 stays halted for every subsequent block.
+        def blocks():
+            step = READ_BLOCK if mode == "mapped" else CHUNK
+            for position in range(0, length, step):
+                count = min(step, length-position)
+                if mode == "direct":
+                    self.request(5, offset+position, count)
+                address = BASE+offset+position if mode == "mapped" else BUFFER
+                block = self.connection.read(address, count)
+                if len(block) != count:
+                    raise WriterError("short flash read block")
+                yield block
+        return blocks()
+
+    def read_to_file(self, path, offset, length, mode="mapped", progress=None):
+        blocks = self.read_blocks(offset, length, mode)
+        completed = 0
+        opened = False
+        try:
+            with pathlib.Path(path).open("wb") as destination:
+                opened = True
+                if progress:
+                    progress(0)
+                for block in blocks:
+                    if not block or len(block) > length-completed:
+                        raise WriterError("invalid flash read block length")
+                    if destination.write(block) != len(block):
+                        raise WriterError("short output file write")
+                    destination.flush()
+                    completed += len(block)
+                    if progress:
+                        progress(completed)
+                if completed != length:
+                    raise WriterError("incomplete flash read")
+        except (OSError, WriterError, KeyboardInterrupt):
+            if opened:
+                print(f"INCOMPLETE: {path} contains {completed}/{length} completed bytes; "
+                      "do not use it as a complete backup.", file=sys.stderr, flush=True)
+            raise
+        return completed
 
     def transfer(self, operation, offset, data=None, length=None):
         length = len(data) if data is not None else length
@@ -245,6 +333,9 @@ def main(argv=None):
             sub.add_argument("--length", type=number, required=True)
         if name in ("read", "program", "verify"):
             sub.add_argument("file", type=pathlib.Path)
+        if name == "read":
+            sub.add_argument("--read-mode", choices=("mapped", "direct"), default="mapped",
+                             help="mapped: bulk read with CPU0 halted (default); direct: conservative SPI commands")
         if name == "program":
             sub.add_argument("--erase", action="store_true", help="erase covering sectors first; offset must be 4 KiB aligned, final sector tail is erased")
     args = parser.parse_args(argv)
@@ -278,7 +369,8 @@ def main(argv=None):
             for pos in range(0, length, CHUNK):
                 writer.request(2, offset + pos, CHUNK)
         elif args.operation == "read":
-            args.file.write_bytes(writer.transfer(5, offset, length=length))
+            progress = ReadProgress(length)
+            writer.read_to_file(args.file, offset, length, args.read_mode, progress.update)
         else:
             if args.operation == "program":
                 if args.erase:
