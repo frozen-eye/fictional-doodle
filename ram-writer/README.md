@@ -40,7 +40,7 @@ commands. No cross-compiled model test is run as a host executable.
 1. With board power off, open J9 and connect J10 USB for the onboard J-Link OB.
    Use the IC21/xSPI0 CS0 board routing. Flash RESET0 must be deasserted, and
    flash must be in ordinary SPI instruction mode, awake and not suspended.
-2. Obtain debug access and leave CPU0 in SVC (EL1) mode, little-endian, with
+2. Obtain debug access and leave CPU0 in privileged EL1, little-endian, with
    BTCM enabled at `0x00100000`. The default managed mode prepares SCTLR M/C/I
    automatically and restarts OpenOCD before download. No automatic board
    reset, EL2 transition, debug authentication, CPU1/DMA or watchdog shutdown
@@ -51,7 +51,7 @@ commands. No cross-compiled model test is run as a host executable.
    the interrupted application. Hardware breakpoints/watchpoints must be
    removed. A power cycle is required before normal boot.
 
-The host checks SVC, SCTLR M/C/I, and the BTCM base/access bits **before**
+The host checks privileged EL1, SCTLR M/C/I, and the BTCM base/access bits **before**
 downloading. It cannot establish CPU1/DMA quiescence, RESET0, debug permission,
 flash protocol state or EL2 restrictions; `--exclusive-board` acknowledges
 these board prerequisites. Rejection of a state check must be resolved through
@@ -61,7 +61,7 @@ a board-specific setup, not by bypassing that check.
 
 The Python CLI starts a local OpenOCD subprocess using the bundled attach-only
 configuration, prepares CPU0 through CP15, shuts down/restarts the server to
-refresh its SCTLR snapshot, rechecks SVC/SCTLR/BTCM, and only then downloads
+refresh its SCTLR snapshot, rechecks privileged EL1/SCTLR/BTCM, and only then downloads
 the RAM writer and performs the selected operation. CPU0 stays halted across
 the restart; no reset command is issued. It halts CPU0 and stops its server
 after success/error/Ctrl-C where communication permits. No separate terminal
@@ -120,7 +120,7 @@ python3 ram-writer/flash_writer.py --external-openocd \
   --host 127.0.0.1 --exclusive-board prepare-cpu
 ```
 
-This CP15-only command checks SVC/MIDR and bounded CLIDR/CCSIDR geometry,
+This CP15-only command checks privileged EL1/MIDR and bounded CLIDR/CCSIDR geometry,
 cleans/invalidates by set/way, issues explicit barriers, disables SCTLR M/C/I,
 invalidates instruction/branch state, and verifies readback. It never requests
 RAM transfers, flash commands or firmware execution. Cortex-R52 D-cache is
@@ -308,3 +308,27 @@ images. No firmware ABI addresses or erase/program opcodes were changed.
 The 16 KiB transport test uses one memory RPC versus the previous 64 byte-list
 RPCs for the same payload. This is a deterministic request-count comparison,
 not a measured hardware speedup. Mapped reading remains unverified on hardware.
+
+## Flash-operation progress and WSL2 diagnostics
+
+Erase, program and verify now display separate progress bars with transferred
+bytes, average rate and ETA. The erase total includes any rounded final sector.
+Program/erase completion is only emitted after the target reports DONE.
+Mailbox progress allows updates within a request; stale progress is cleared
+before publishing BUSY. A nearly complete busy request remains below 100%.
+Logs/non-TTY stderr get periodic complete lines instead of cursor updates.
+
+TCP connect errors identify the endpoint; RPC timeout/reset errors identify the
+command, close the uncertain stream and do not retry an erase/program. CLI
+errors include the current operation phase and managed log path. WSL2 on the
+tested PX13 timed out connecting to free port 6666 despite a successful local
+bind. Port discovery/closure and startup readiness now use local bind checks
+before attempting any TCP handshake. A busy unidentified service is never
+force-killed.
+
+Recovery accepts privileged EL1 SVC/System/FIQ/IRQ/Abort/Undefined modes, still
+requiring the R52 identity, prepared SCTLR and enabled BTCM. The host sets
+CPSR to SVC before RAM entry. User and HYP/EL2 remain unsupported. The updated
+client was verified with automatic probe from an existing Undefined Instruction
+handler on the board, then direct reading and verifying 256 bytes without
+changing flash. Actual erase/program were not run during this diagnosis.

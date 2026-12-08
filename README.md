@@ -6,7 +6,7 @@ OpenOCD and J-Link OB. A Python CLI supports flash identification, read,
 
 ## Status
 
-Experimental. ARM cross-build and 56 Python tests plus a fake-NOR C suite pass.
+Experimental. ARM cross-build and 64 Python tests plus a fake-NOR C suite pass.
 CPU preparation, JEDEC/SFDP probe and a 256-byte read have been reported
 successful on hardware. Erase/program and full-flash reads remain unverified.
 Bulk reads now use a read-only xSPI map and 16 KiB OpenOCD word transfers,
@@ -72,7 +72,7 @@ speed guarantee. Program/erase still use direct command verification.
 ## One-command operation
 
 No separate OpenOCD terminal is needed. With CPU1/DMA/watchdogs quiescent and
-CPU0 already in SVC with BTCM enabled:
+CPU0 in a privileged EL1 mode with BTCM enabled:
 
 ```sh
 python3 ram-writer/flash_writer.py \
@@ -93,5 +93,22 @@ An already running local OpenOCD exposing `rzt2m.cpu0` on the selected Tcl
 port is identified, halted and shut down before starting the managed server.
 Other services/targets are rejected. This automation is covered by real
 subprocess/TCP tests and a dummy/noinit xPack check; the automatic sequence
-still needs validation on the physical board. Firmware `.bin` is unchanged
+has also passed automatic probe and 256-byte direct read/verify on the board.
+Erase/program progress remains covered by the fake-NOR and transport tests. Firmware `.bin` is unchanged
 by the lifecycle feature and does not need rebuilding for this Python update.
+
+## Progress and timeout diagnostics
+
+Erase, program, verify and read show a terminal progress bar with byte counts,
+rate and ETA (line-based updates when stderr is redirected). Program progress
+uses the writer mailbox within each 4 KiB request; completion is reported only
+after successful target status. Failed/timed-out mutating requests are never
+retried automatically. Error messages name the connection/CPU/operation phase
+and the Tcl command that failed. A timed-out RPC stream is closed.
+
+WSL2 can time out connecting to an unused Tcl port. Managed mode first probes
+local bind availability and starts its server directly when the port is free;
+it also waits for the child to bind before connecting. Existing listeners are
+still identified before shutdown. Privileged EL1 exception modes are accepted
+for recovery from a crashed application; the actual RAM entry explicitly sets
+SVC. User and HYP/EL2 modes remain rejected.
