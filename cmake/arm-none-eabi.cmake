@@ -1,0 +1,11 @@
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR cortex-r52)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ARM_TOOLCHAIN_BIN)
+
+set(ARM_TOOLCHAIN_BIN "" CACHE PATH "Directory containing arm-none-eabi-gcc")
+find_program(CMAKE_C_COMPILER NAMES arm-none-eabi-gcc HINTS "${ARM_TOOLCHAIN_BIN}" REQUIRED)
+set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}" CACHE FILEPATH "GNU Arm assembler driver")
+get_filename_component(_arm_bin "${CMAKE_C_COMPILER}" DIRECTORY)
+find_program(CMAKE_OBJCOPY NAMES arm-none-eabi-objcopy HINTS "${_arm_bin}" REQUIRED)
+find_program(ARM_SIZE NAMES arm-none-eabi-size HINTS "${_arm_bin}" REQUIRED)
