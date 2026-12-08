@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exclusive-board OpenOCD Tcl transport for the RZ/T2M RAM writer."""
 import argparse
+import errno
 import math
 import os
 import pathlib
@@ -22,6 +23,7 @@ SIZE = 0x04000000
 BASE = 0x60000000
 MAGIC = 0x525A4657
 BUSY, DONE = 1, 2
+PRIVILEGED_EL1_MODES = (0x11, 0x12, 0x13, 0x17, 0x1b, 0x1f)
 
 
 class WriterError(RuntimeError):
@@ -46,7 +48,10 @@ def flash_range(offset, length):
 
 class TclConnection:
     def __init__(self, host, port):
-        self.sock = socket.create_connection((host, port), timeout=5)
+        try:
+            self.sock = socket.create_connection((host, port), timeout=5)
+        except TimeoutError as exc:
+            raise WriterError(f"TCP connect to OpenOCD at {host}:{port} timed out before handshake") from exc
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.pending = b""
 
@@ -55,12 +60,20 @@ class TclConnection:
 
     def command(self, command):
         # Catch OpenOCD Tcl errors explicitly; a raw Tcl port reply has no status.
-        self.sock.sendall(("if {[catch {" + command + "} __fw_result]} {format {ERR:%s} $__fw_result} else {format {OK:%s} $__fw_result}\x1a").encode())
-        while b"\x1a" not in self.pending:
-            data = self.sock.recv(65536)
-            if not data:
-                raise WriterError("OpenOCD closed the Tcl connection")
-            self.pending += data
+        try:
+            self.sock.sendall(("if {[catch {" + command + "} __fw_result]} {format {ERR:%s} $__fw_result} else {format {OK:%s} $__fw_result}\x1a").encode())
+            while b"\x1a" not in self.pending:
+                data = self.sock.recv(65536)
+                if not data:
+                    raise WriterError("OpenOCD closed the Tcl connection")
+                self.pending += data
+        except (TimeoutError, ConnectionError) as exc:
+            # Response framing is uncertain after a timeout. Never reuse this
+            # stream or retry a potentially mutating command automatically.
+            self.close()
+            summary = command.split("{", 1)[0].strip()[:140]
+            raise WriterError(f"OpenOCD command {summary!r}: {type(exc).__name__}; "
+                              "connection closed; command was not retried") from exc
         reply, self.pending = self.pending.split(b"\x1a", 1)
         reply = reply.decode().strip()
         if not reply.startswith("OK:"):
@@ -142,20 +155,29 @@ class ManagedOpenOCD:
 
     def _wait_port_closed(self):
         deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                probe = socket.create_connection((self.host, self.port), timeout=0.2)
-            except ConnectionRefusedError:
-                return
-            except OSError as exc:
-                raise WriterError(f"cannot confirm OpenOCD port closure: {exc}") from exc
-            else:
-                probe.close()
+        while not self._port_available():
             if time.monotonic() >= deadline:
                 raise WriterError("existing OpenOCD did not shut down; no process was killed")
             time.sleep(0.1)
 
+    def _port_available(self):
+        family = socket.AF_INET6 if self.host == "::1" else socket.AF_INET
+        try:
+            with socket.socket(family) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind((self.host, self.port))
+            return True
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return False
+            raise WriterError(f"cannot check local Tcl port {self.host}:{self.port}: {exc}") from exc
+
     def _stop_existing(self):
+        # WSL2 mirrored networking can time out connecting to an unused port.
+        # A local bind proves it is available without a speculative TCP probe.
+        if self._port_available():
+            return
+        print(f"Identifying existing listener at {self.host}:{self.port}...", file=sys.stderr, flush=True)
         try:
             existing = TclConnection(self.host, self.port)
         except ConnectionRefusedError:
@@ -199,10 +221,12 @@ class ManagedOpenOCD:
                 code = self.process.poll()
                 if code is not None:
                     raise WriterError(f"OpenOCD exited with status {code}; inspect {self.log}")
-                try:
-                    connection = TclConnection(self.host, self.port)
-                except ConnectionRefusedError:
-                    connection = None
+                connection = None
+                if not self._port_available():
+                    try:
+                        connection = TclConnection(self.host, self.port)
+                    except ConnectionRefusedError:
+                        pass
                 if connection is not None:
                     try:
                         if connection.command("set __ram_writer_session") != token:
@@ -286,22 +310,39 @@ def prepared_writer(server, timeout):
     raise WriterError("CPU preparation did not persist across OpenOCD restart")
 
 
-class ReadProgress:
-    def __init__(self, total):
+class OperationProgress:
+    def __init__(self, total, label):
         self.total = total
+        self.label = label
         self.started = time.monotonic()
         self.last = -math.inf
+        self.completed = 0
 
     def update(self, completed):
+        self.completed = max(self.completed, min(completed, self.total))
         now = time.monotonic()
-        if now - self.last < 1 and completed != self.total:
+        if now - self.last < 1 and self.completed != self.total:
             return
         self.last = now
         elapsed = max(now - self.started, 1e-9)
-        rate = completed / elapsed
-        eta = f"{(self.total-completed)/rate:.0f}s" if rate else "--"
-        print(f"Read {completed}/{self.total} bytes ({completed/self.total:.1%}), "
-              f"{rate/1024:.1f} KiB/s, ETA {eta}", file=sys.stderr, flush=True)
+        rate = self.completed / elapsed
+        eta = f"{(self.total-self.completed)/rate:.0f}s" if rate else "--"
+        percent = self.completed/self.total*100
+        if self.completed < self.total:
+            percent = min(percent, 99.9)
+        filled = int(self.completed/self.total*24)
+        bar = "#"*filled + "-"*(24-filled)
+        text = (f"{self.label} [{bar}] {percent:5.1f}% {self.completed}/{self.total} bytes, "
+                f"{rate/1024:.1f} KiB/s, ETA {eta}")
+        interactive = sys.stderr.isatty()
+        print(("\r" if interactive else "")+text,
+              end="\n" if not interactive or self.completed == self.total else "",
+              file=sys.stderr, flush=True)
+
+
+class ReadProgress(OperationProgress):
+    def __init__(self, total):
+        super().__init__(total, "Read")
 
 
 def cache_operands(level, ccsidr):
@@ -330,8 +371,8 @@ class Writer:
         c.command("targets rzt2m.cpu0")
         c.command("halt")
         cpsr = int(c.command("dict get [get_reg cpsr] cpsr"), 0)
-        if cpsr & 0x1f != 0x13:
-            raise WriterError("CPU preparation requires CPU0 already in SVC mode")
+        if cpsr & 0x1f not in PRIVILEGED_EL1_MODES:
+            raise WriterError("CPU preparation requires privileged EL1 (SVC/System/IRQ/FIQ/Abort/Undefined); User/HYP unsupported")
         midr = int(c.command("aarch64 mrc 15 0 0 0 0"), 0)
         if midr & 0xff0ffff0 != 0x410fd130:
             raise WriterError(f"CPU preparation supports Cortex-R52 only; MIDR={midr:#010x}")
@@ -378,8 +419,8 @@ class Writer:
         c.command("targets rzt2m.cpu0")
         c.command("halt")
         cpsr = int(c.command("dict get [get_reg cpsr] cpsr"), 0)
-        if cpsr & 0x1f != 0x13:
-            raise WriterError("CPU0 must already be in SVC mode; no EL2/Hyp transition is implemented")
+        if cpsr & 0x1f not in PRIVILEGED_EL1_MODES:
+            raise WriterError("CPU0 requires privileged EL1 (SVC/System/IRQ/FIQ/Abort/Undefined); no User/EL2/Hyp transition is implemented")
         sctlr = int(c.command("aarch64 mrc 15 0 1 0 0"), 0)
         if sctlr & ((1 << 0) | (1 << 2) | (1 << 12)):
             raise CpuNotPreparedError(f"CPU0 SCTLR={sctlr:#010x}: M/C/I must be clear before download; disable MPU/caches using a verified board setup")
@@ -413,7 +454,7 @@ class Writer:
         self.capabilities = words[9]
         self.request(1, 0, 0)
 
-    def request(self, command, offset, length, data=None):
+    def request(self, command, offset, length, data=None, progress=None):
         c = self.connection
         if data is not None:
             if len(data) != length or length > CHUNK:
@@ -421,6 +462,8 @@ class Writer:
             c.write(BUFFER, data)
         # Writer is halted, so publish parameters before BUSY atomically.
         words = [command, BUSY, offset, length]
+        if progress:
+            c.command(f"write_memory {MAILBOX+32:#x} 32 {{0}}")
         c.command(f"write_memory {MAILBOX + 8:#x} 32 {{" + " ".join(str(v) for v in words) + "}")
         c.command("resume")
         deadline = time.monotonic() + self.timeout
@@ -432,11 +475,15 @@ class Writer:
                 raise WriterError("RAM writer mailbox identity changed")
             status = result[3]
             if status == DONE:
+                if progress:
+                    progress(length)
                 return result
             if status != BUSY:
                 raise WriterError(f"RAM writer status {status:#x}, detail {result[7]:#x}, JEDEC {result[6]:06x}")
+            if progress:
+                progress(min(result[8], max(0, length-1)))
             if time.monotonic() >= deadline:
-                raise WriterError("RAM writer operation timeout; CPU0 left halted")
+                raise WriterError(f"RAM writer command {command} timeout at offset {offset:#x}; CPU0 left halted")
             c.command("resume")
 
     def read_blocks(self, offset, length, mode="mapped"):
@@ -492,14 +539,30 @@ class Writer:
             raise
         return completed
 
-    def transfer(self, operation, offset, data=None, length=None):
+    def erase(self, offset, length, progress=None):
+        offset = flash_range(offset, length)
+        if (offset | length) & (CHUNK-1):
+            raise WriterError("erase offset and length must be 4 KiB aligned")
+        if progress:
+            progress(0)
+        for position in range(0, length, CHUNK):
+            self.request(2, offset+position, CHUNK,
+                         progress=(lambda done, base=position: progress(base+done)) if progress else None)
+
+    def transfer(self, operation, offset, data=None, length=None, progress=None):
         length = len(data) if data is not None else length
         offset = flash_range(offset, length)
         result = bytearray()
+        if progress:
+            progress(0)
         for pos in range(0, length, CHUNK):
             count = min(CHUNK, length - pos)
             block = None if data is None else data[pos:pos + count]
-            self.request(operation, offset + pos, count, block)
+            if progress:
+                self.request(operation, offset+pos, count, block,
+                             progress=lambda done, base=pos: progress(base+done))
+            else:
+                self.request(operation, offset+pos, count, block)
             if operation == 5:
                 result.extend(self.connection.read(BUFFER, count))
         return bytes(result)
@@ -539,6 +602,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     c = None
     server = None
+    phase = "input validation"
     try:
         if not math.isfinite(args.timeout) or args.timeout <= 0:
             raise WriterError("timeout must be finite and positive")
@@ -559,6 +623,7 @@ def main(argv=None):
                 raise WriterError("erase offset and length must be 4 KiB aligned")
             if args.operation == "program" and args.erase and offset % CHUNK:
                 raise WriterError("program --erase requires a 4 KiB aligned offset")
+        phase = "OpenOCD connection and CPU preparation"
         if args.external_openocd:
             c = TclConnection(args.host, args.port)
             writer = Writer(c, args.timeout)
@@ -580,30 +645,39 @@ def main(argv=None):
             if args.operation == "prepare-cpu":
                 print("CPU0 prepared and OpenOCD restarted; CPU0 remains halted.")
                 return 0
+        phase = "RAM writer download and initialization"
+        print("Loading RAM writer...", file=sys.stderr, flush=True)
         writer.start(image)
+        phase = args.operation
         if args.operation == "probe":
             words = writer.connection.words(MAILBOX, 16)
             print(f"IC21 JEDEC {words[6]:06x}, 64 MiB")
         elif args.operation == "erase":
-            for pos in range(0, length, CHUNK):
-                writer.request(2, offset + pos, CHUNK)
+            phase = "erase"
+            writer.erase(offset, length, OperationProgress(length, "Erase").update)
         elif args.operation == "read":
+            phase = "read"
             progress = ReadProgress(length)
             writer.read_to_file(args.file, offset, length, args.read_mode, progress.update)
         else:
             if args.operation == "program":
                 if args.erase:
-                    for pos in range(0, length, CHUNK):
-                        writer.request(2, offset + pos, CHUNK)
-                writer.transfer(3, offset, payload)
-            writer.transfer(4, offset, payload)
+                    phase = "erase"
+                    erase_length = (length+CHUNK-1)//CHUNK*CHUNK
+                    writer.erase(offset, erase_length, OperationProgress(erase_length, "Erase").update)
+                phase = "program"
+                writer.transfer(3, offset, payload, progress=OperationProgress(length, "Program").update)
+            phase = "verify"
+            writer.transfer(4, offset, payload, progress=OperationProgress(length, "Verify").update)
         print("OK; CPU0 halted. Power-cycle before normal boot.")
         return 0
     except KeyboardInterrupt:
         print("Interrupted; attempting to halt CPU0.", file=sys.stderr)
         return 130
     except (OSError, ValueError, WriterError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR [{phase}]: {exc}", file=sys.stderr)
+        if server is not None:
+            print(f"OpenOCD log: {server.log}", file=sys.stderr)
         return 1
     finally:
         if server is not None:
