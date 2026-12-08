@@ -6,10 +6,12 @@ OpenOCD and J-Link OB. A Python CLI supports flash identification, read,
 
 ## Status
 
-Experimental. ARM cross-build and 27 Python tests plus a fake-NOR C suite pass.
+Experimental. ARM cross-build and 39 Python tests plus a fake-NOR C suite pass.
 CPU preparation, JEDEC/SFDP probe and a 256-byte read have been reported
 successful on hardware. Erase/program and full-flash reads remain unverified.
-Reads currently use 8-byte SPI transfers and are slow for large backups.
+Bulk reads now use a read-only xSPI map and 16 KiB OpenOCD word transfers,
+with incremental output and progress/rate reporting. This new mapped path
+needs hardware validation; direct SPI reads remain available for comparison.
 
 ## Build and test
 
@@ -18,10 +20,20 @@ The FSP runtime is not linked. See the [complete guide](ram-writer/README.md)
 for header setup, board prerequisites and OpenOCD installation requirements.
 
 ```sh
-export FSP_ROOT=/path/to/rz-fsp/rzt
-bash ram-writer/build.sh
-bash ram-writer/test.sh
+cmake -S . -B build/arm \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake \
+  -DARM_TOOLCHAIN_BIN=/path/to/arm-none-eabi/bin \
+  -DFSP_ROOT=/path/to/rz-fsp/rzt
+cmake --build build/arm --parallel
+
+cmake -S . -B build/host -DRAM_WRITER_BUILD_FIRMWARE=OFF
+cmake --build build/host --parallel
+ctest --test-dir build/host --output-on-failure
 ```
+
+Firmware outputs are `build/arm/ram-writer.{elf,bin,map}`. CMake 3.20+ is
+required; omit `ARM_TOOLCHAIN_BIN` when the GNU Arm tools are already on PATH.
+The existing `ram-writer/build.sh` wrapper and `ram-writer/test.sh` also work.
 
 OpenOCD must support both `jlink` and `armv8r`; the ordinary upstream 0.12.0
 release does not provide `armv8r`. The tested attach setup uses xPack 0.12.0-7.
@@ -35,3 +47,21 @@ generate Renesas ROM boot headers.
 Project code is licensed under [MIT](LICENSE). Renesas headers and OpenOCD
 are external dependencies and retain their own licenses. See
 [third-party notices](THIRD_PARTY_NOTICES.md).
+
+## Faster backups
+
+Rebuild the ARM image after updating; an old `.bin` cannot enable mapped reads.
+After the board preparation/probe steps in the guide, start with a small read
+and compare it with `--read-mode direct`. Then read a full image:
+
+```sh
+python3 ram-writer/flash_writer.py --host 127.0.0.1 \
+  --writer build/arm/ram-writer.bin --exclusive-board \
+  read --offset 0x60000000 --length 0x04000000 backup.bin
+```
+
+The default `--read-mode mapped` configures and validates the xSPI window once,
+then reads with CPU0 halted. Output is flushed after each block and progress
+shows transferred bytes, rate and ETA. A failure leaves a clearly reported
+partial file. There is no automatic fallback to direct mode or unmeasured
+speed guarantee. Program/erase still use direct command verification.

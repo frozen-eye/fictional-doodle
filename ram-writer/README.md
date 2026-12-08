@@ -32,6 +32,8 @@ using its `rzt` directory as `FSP_ROOT`. An older FSP layout may instead have
 `ram-writer/build/ram-writer.{elf,bin,map}`. `FSP_ROOT` only supplies the vendor
 `R9A07G074.h` register layout; this does not build or change the FSP checkout.
 The linker warns about RWX RAM, which is intentional for the standalone image.
+The wrapper invokes CMake; see the root README for direct CMake and native CTest
+commands. No cross-compiled model test is run as a host executable.
 
 ## Prepare the board
 
@@ -184,15 +186,20 @@ destroyed in these ranges:
 The mailbox consists of sixteen little-endian 32-bit words:
 `magic=0x525A4657`, `version=1`, command, status, flash offset, length,
 JEDEC (`0xC2351A`), detail (absolute flash offset of mismatch), progress,
-and seven reserved words. Commands are init=1, erase=2, program=3, verify=4,
-read=5. Status is idle=0, busy=1, done=2. Errors `0x100..0x108` are invalid
+and seven extension words. Extension word 0 (mailbox index 9) advertises
+capabilities: bit 0 enables command 6. Extension word 1 (mailbox index 10)
+returns the mapped base only after map validation succeeds. Commands are
+init=1, erase=2, program=3, verify=4,
+read=5, map-read=6. Status is idle=0, busy=1, done=2. Errors `0x100..0x108` are invalid
 argument, not initialized, I/O, wrong ID, unsupported SFDP, timeout, write
 protection/WEL failure, needs erase, mismatch (see `writer.h`).
 
 The host halts CPU0 before touching staging/mailbox, publishes parameters
 and BUSY, then resumes. It halts/resumes between status polls. The writer uses
-barriers before publishing completion. No cached memory-mapped flash read is
-used for verification. A failure during mutation invalidates initialization;
+barriers before publishing completion. Program/erase verification continues to
+use direct SPI reads. The new bulk read path uses mapped memory with CPU caches disabled and controller prefetch
+disabled, after comparing selected mapped samples against direct SPI data.
+A failure during mutation invalidates initialization;
 reinitialization is required before further requests. Protection bits are
 never cleared and nonvolatile flash configuration registers are never written.
 
@@ -222,3 +229,45 @@ Boot-image formation: [Renesas Device Setup Guide for Flash Boot](https://www.re
 
 CPU-preparation references: [Arm Cortex-R52 TRM](https://documentation-service.arm.com/static/66548bea4072745e25d843bc)
 and the [OpenOCD SCTLR/memory-access implementation](https://github.com/openocd-org/openocd/blob/master/src/target/aarch64.c).
+
+## Bulk read mode and progress
+
+The default `read --read-mode mapped` uses command 6 to configure a read-only
+CS0 map at `0x60000000` using the SFDP-selected single-lane, four-byte-address
+read command. It keeps the existing conservative xSPI clock, disables XIP
+continuation, prefetch and write combining, and clears the controller read
+buffer. It compares 32-byte samples at zero, across the 16 MiB boundary, at
+the end of flash, and at the requested edges against direct command reads.
+Failure prevents host reads; there is no silent fallback. Sample validation
+is not an exhaustive correctness check of all flash bytes.
+
+CPU0 then remains halted while OpenOCD reads aligned 32-bit words in blocks
+of up to 16 KiB. Unaligned edges use exact byte reads. The host writes and
+flushes completed blocks immediately, prints bytes/percentage, average KiB/s
+and ETA about once a second, and reports incomplete output on error/Ctrl-C.
+Memory usage is bounded by the transfer block instead of the full flash size.
+The RPC socket has a five-second timeout; `--timeout` controls writer request
+polling, not each socket operation. A slow/stalled mapped access fails clearly.
+
+Use the unchanged direct SPI path to compare data:
+
+```sh
+python3 ram-writer/flash_writer.py \
+  --writer ram-writer/build/ram-writer.bin --exclusive-board \
+  read --offset 0x60000000 --length 0x1000 --read-mode direct direct.bin
+python3 ram-writer/flash_writer.py \
+  --writer ram-writer/build/ram-writer.bin --exclusive-board \
+  read --offset 0x60000000 --length 0x1000 --read-mode mapped mapped.bin
+cmp direct.bin mapped.bin
+```
+
+Repeat at `0x60FFFFF0` with length `0x40` and at `0x63FFF000` with length
+`0x1000` before trusting a full backup. Direct mode still issues SPI commands
+in at most 8-byte pieces, but its staging-buffer download now also uses word
+bursts. Rebuild the firmware after pulling this change; the host checks the
+capability bit and reports a clear rebuild/direct-mode instruction for old
+images. No firmware ABI addresses or erase/program opcodes were changed.
+
+The 16 KiB transport test uses one memory RPC versus the previous 64 byte-list
+RPCs for the same payload. This is a deterministic request-count comparison,
+not a measured hardware speedup. Mapped reading remains unverified on hardware.
