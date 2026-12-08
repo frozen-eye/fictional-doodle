@@ -6,7 +6,7 @@ OpenOCD and J-Link OB. A Python CLI supports flash identification, read,
 
 ## Status
 
-Experimental. ARM cross-build and 64 Python tests plus a fake-NOR C suite pass.
+Experimental. ARM cross-build and 66 Python tests plus a fake-NOR C suite pass.
 CPU preparation, JEDEC/SFDP probe and a 256-byte read have been reported
 successful on hardware. Erase/program and full-flash reads remain unverified.
 Bulk reads now use a read-only xSPI map and 16 KiB OpenOCD word transfers,
@@ -112,3 +112,24 @@ it also waits for the child to bind before connecting. Existing listeners are
 still identified before shutdown. Privileged EL1 exception modes are accepted
 for recovery from a crashed application; the actual RAM entry explicitly sets
 SVC. User and HYP/EL2 modes remain rejected.
+
+## Buffered programming
+
+The default `program --program-mode buffered` writes through the RZ/T2M xSPI
+64-byte memory-write combiner. A 256-byte NOR page uses four program commands,
+compared with 32 in the legacy mode. The controller/driver limit for this chip
+is 64 bytes; full 256-byte single-command programming is not claimed.
+The clock and protocol remain conservative SPI 1S-1S-1S.
+
+Rebuild `build/arm/ram-writer.bin` after updating. The host checks a capability
+bit before erasing and rejects an old image with a rebuild instruction.
+`program --program-mode direct` selects the original <=8-byte path explicitly.
+The CLI prints the mode and maximum command size before starting erase/write.
+Bit-transition preflight, WREN/WEL, bounded bridge/WIP waits and direct byte
+verification remain mandatory. No uncertain write is retried in another mode.
+
+The fake-NOR suite proves 64 rather than 512 program/WREN cycles for 4 KiB,
+including partial/unaligned blocks and >16 MiB addresses. Buffered hardware
+programming has not yet been run. The new image passed a non-mutating
+4 KiB backup read, but write throughput has not been measured on the board.
+Reference: [Renesas QSPI write limits](https://renesas.github.io/rzt-fsp/group___x_s_p_i___q_s_p_i.html).

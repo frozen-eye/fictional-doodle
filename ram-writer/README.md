@@ -178,8 +178,8 @@ Offsets may be relative (`0`) or mapped (`0x60000000`). Without `--erase`,
 programming permits only existing `1` bits to become `0`; a request requiring
 `0 -> 1` is rejected before that 4 KiB chunk is written. Earlier chunks may
 already have been written if a later chunk fails. There is no transaction or
-rollback. Programming uses up to 8 bytes per command, deliberately favoring a
-small auditable command path over speed.
+rollback. Buffered programming uses up to 64 bytes per command. The explicit direct
+mode retains the original up-to-8-byte commands.
 
 This writer transports raw bytes; it does not generate Renesas ROM boot
 parameters or convert an arbitrary application ELF into a bootable image.
@@ -224,10 +224,10 @@ The mailbox consists of sixteen little-endian 32-bit words:
 `magic=0x525A4657`, `version=1`, command, status, flash offset, length,
 JEDEC (`0xC2351A`), detail (absolute flash offset of mismatch), progress,
 and seven extension words. Extension word 0 (mailbox index 9) advertises
-capabilities: bit 0 enables command 6. Extension word 1 (mailbox index 10)
+capabilities: bit 0 enables command 6; bit 1 enables command 7. Extension word 1 (mailbox index 10)
 returns the mapped base only after map validation succeeds. Commands are
 init=1, erase=2, program=3, verify=4,
-read=5, map-read=6. Status is idle=0, busy=1, done=2. Errors `0x100..0x108` are invalid
+read=5, map-read=6, buffered-program=7. Status is idle=0, busy=1, done=2. Errors `0x100..0x108` are invalid
 argument, not initialized, I/O, wrong ID, unsupported SFDP, timeout, write
 protection/WEL failure, needs erase, mismatch (see `writer.h`).
 
@@ -332,3 +332,45 @@ CPSR to SVC before RAM entry. User and HYP/EL2 remain unsupported. The updated
 client was verified with automatic probe from an existing Undefined Instruction
 handler on the board, then direct reading and verifying 256 bytes without
 changing flash. Actual erase/program were not run during this diagnosis.
+
+## Buffered writes (RZ/T2M)
+
+Rebuild the ARM image before using the default buffered program mode. It is
+advertised by mailbox capability bit 1 and uses command 7; command 3 remains
+the legacy direct mode. The host checks support before any `--erase` request
+and never silently falls back after a mutating failure.
+
+```sh
+python3 ram-writer/flash_writer.py \
+  --writer build/arm/ram-writer.bin --exclusive-board \
+  program --offset 0x60000000 --program-mode buffered --erase image.bin
+```
+
+The initial 256-byte-per-command proposal was revised after checking the
+[official Renesas RZ/T QSPI driver documentation](https://renesas.github.io/rzt-fsp/group___x_s_p_i___q_s_p_i.html):
+RZ/T2M permits up to 64 bytes per write. The freestanding backend configures
+single-lane four-byte mapped writes with a 64-byte combiner (MWRCOMB=1,
+MWRSIZE=0x0F), keeps prefetch/XIP off, and uses an explicit push for a partial
+buffer after DSB and the prescribed register-read settling delay. All chunks
+are confined to a 64-byte block and a 256-byte NOR page. Aligned chunks use
+word stores; unaligned/tail chunks use byte stores without padding or touching
+adjacent bytes. The mapped write permission is closed after the bounded
+MEMACC/WRBUFNE completion wait, also on failure. Completion uses levels rather
+than requiring observation of a transient busy pulse during debugger halts.
+
+Each chunk has WREN/WEL checking before the operation and bounded NOR WIP
+polling plus WEL-consumption checking after it. Direct reads preflight the
+entire request for 0-to-1 transitions and verify its bytes independently after
+programming. A timeout may leave an on-device write in progress; no automatic
+retry or rollback is attempted. Status/configuration protection bits are not
+changed. The SPI frequency is unchanged; this is not quad programming.
+
+On the model, aligned 4 KiB needs 64 program cycles instead of 512, and a
+256-byte page needs four instead of 32. This is a command-count comparison,
+not a measured hardware throughput multiplier. The ARM image cross-builds
+and fake-NOR tests pass including ignored/protected writes, WEL not consumed,
+bridge failure, WIP timeout, unaligned boundaries, last flash byte and both
+SFDP addressing profiles. Hardware programming remains unverified: the
+new image passed a 4 KiB direct backup read, but no hardware program/erase
+was performed during this feature implementation. Confirm the exact test
+payload and target before executing a hardware write benchmark.
