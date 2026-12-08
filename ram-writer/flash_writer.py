@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Exclusive-board OpenOCD Tcl transport for the RZ/T2M RAM writer."""
+import argparse
+import math
+import pathlib
+import socket
+import time
+
+IMAGE = 0x00102000
+MAILBOX = 0x0010D000
+BUFFER = 0x0010E000
+CHUNK = 4096
+SIZE = 0x04000000
+BASE = 0x60000000
+MAGIC = 0x525A4657
+BUSY, DONE = 1, 2
+
+
+class WriterError(RuntimeError):
+    pass
+
+
+def number(value):
+    return int(value, 0)
+
+
+def flash_range(offset, length):
+    if BASE <= offset < BASE + SIZE:
+        offset -= BASE
+    if length <= 0 or offset < 0 or offset >= SIZE or length > SIZE - offset:
+        raise WriterError("flash range must be nonempty and inside the 64 MiB IC21")
+    return offset
+
+
+class TclConnection:
+    def __init__(self, host, port):
+        self.sock = socket.create_connection((host, port), timeout=5)
+        self.pending = b""
+
+    def close(self):
+        self.sock.close()
+
+    def command(self, command):
+        # Catch OpenOCD Tcl errors explicitly; a raw Tcl port reply has no status.
+        self.sock.sendall(("if {[catch {" + command + "} __fw_result]} {format {ERR:%s} $__fw_result} else {format {OK:%s} $__fw_result}\x1a").encode())
+        while b"\x1a" not in self.pending:
+            data = self.sock.recv(65536)
+            if not data:
+                raise WriterError("OpenOCD closed the Tcl connection")
+            self.pending += data
+        reply, self.pending = self.pending.split(b"\x1a", 1)
+        reply = reply.decode().strip()
+        if not reply.startswith("OK:"):
+            detail = reply.removeprefix("ERR:") or "command failed without Tcl error text; inspect OpenOCD log"
+            raise WriterError(f"OpenOCD command {command!r}: {detail}")
+        return reply[3:]
+
+    def words(self, address, count):
+        result = self.command(f"read_memory {address:#x} 32 {count}")
+        try:
+            values = [int(x, 0) for x in result.split()]
+        except ValueError as exc:
+            raise WriterError("invalid OpenOCD memory reply: " + result) from exc
+        if len(values) != count:
+            raise WriterError("short OpenOCD memory reply")
+        return values
+
+    def write(self, address, data):
+        # No filenames enter Tcl. Small batches avoid excessively long Tcl lines.
+        for start in range(0, len(data), 256):
+            block = data[start:start + 256]
+            self.command(f"write_memory {address + start:#x} 8 {{" + " ".join(str(x) for x in block) + "}")
+
+    def read(self, address, length):
+        result = bytearray()
+        for start in range(0, length, 256):
+            count = min(256, length - start)
+            values = self.command(f"read_memory {address + start:#x} 8 {count}")
+            try:
+                block = bytes(int(x, 0) for x in values.split())
+            except ValueError as exc:
+                raise WriterError("invalid OpenOCD byte reply") from exc
+            if len(block) != count:
+                raise WriterError("short OpenOCD byte reply")
+            result.extend(block)
+        return bytes(result)
+
+
+def cache_operands(level, ccsidr):
+    """Decode the legacy CCSIDR set/way format implemented by Cortex-R52."""
+    line_shift = (ccsidr & 7) + 4
+    ways = ((ccsidr >> 3) & 0x3ff) + 1
+    sets = ((ccsidr >> 13) & 0x7fff) + 1
+    if not 0 <= level < 7 or ways > 16 or sets > 8192 or ways * sets > 65536:
+        raise WriterError("unsupported cache geometry; CPU preparation refused")
+    way_shift = 32 - (ways - 1).bit_length()
+    if ways > 1 and (sets - 1) << line_shift >= 1 << way_shift:
+        raise WriterError("overlapping cache set/way fields; CPU preparation refused")
+    return [((way << way_shift) if ways > 1 else 0) | (index << line_shift) | (level << 1)
+            for way in reversed(range(ways)) for index in reversed(range(sets))]
+
+
+class Writer:
+    def __init__(self, connection, timeout=30):
+        self.connection = connection
+        self.timeout = timeout
+
+    def prepare_cpu(self):
+        """CP15-only takeover. Restart OpenOCD before any RAM transfer/resume."""
+        c = self.connection
+        c.command("targets rzt2m.cpu0")
+        c.command("halt")
+        cpsr = int(c.command("dict get [get_reg cpsr] cpsr"), 0)
+        if cpsr & 0x1f != 0x13:
+            raise WriterError("CPU preparation requires CPU0 already in SVC mode")
+        midr = int(c.command("aarch64 mrc 15 0 0 0 0"), 0)
+        if midr & 0xff0ffff0 != 0x410fd130:
+            raise WriterError(f"CPU preparation supports Cortex-R52 only; MIDR={midr:#010x}")
+        sctlr = int(c.command("aarch64 mrc 15 0 1 0 0"), 0)
+        clidr = int(c.command("aarch64 mrc 15 1 0 0 1"), 0)
+        selector = int(c.command("aarch64 mrc 15 2 0 0 0"), 0)
+        operands = []
+        try:
+            for level in range(7):
+                kind = (clidr >> (3 * level)) & 7
+                if kind > 4:
+                    raise WriterError("reserved CLIDR cache type; CPU preparation refused")
+                if kind in (2, 3, 4):
+                    c.command(f"aarch64 mcr 15 2 0 0 0 {level << 1}")
+                    c.command("aarch64 mcr 15 0 7 5 4 0")  # CP15 ISB
+                    ccsidr = int(c.command("aarch64 mrc 15 1 0 0 0"), 0)
+                    operands.extend(cache_operands(level, ccsidr))
+                    if len(operands) > 65536:
+                        raise WriterError("cache hierarchy exceeds maintenance budget")
+        finally:
+            c.command(f"aarch64 mcr 15 2 0 0 0 {selector}")
+            c.command("aarch64 mcr 15 0 7 5 4 0")
+        # No read_memory/write_memory or resume is permitted below: OpenOCD
+        # retains the old SCTLR snapshot until a fresh debug-entry/server.
+        c.command(f"reg cpsr {cpsr | 0x1c0:#x}")
+        c.command("aarch64 mcr 15 0 7 10 4 0")  # drain buffered stores: DSB
+        for operand in operands:
+            c.command(f"aarch64 mcr 15 0 7 14 2 {operand}")  # DCCISW
+        c.command("aarch64 mcr 15 0 7 10 4 0")
+        desired = sctlr & ~0x1005
+        c.command(f"aarch64 mcr 15 0 1 0 0 {desired}")
+        c.command("aarch64 mcr 15 0 7 5 4 0")
+        c.command("aarch64 mcr 15 0 7 5 0 0")  # ICIALLU
+        c.command("aarch64 mcr 15 0 7 5 6 0")  # BPIALL
+        c.command("aarch64 mcr 15 0 7 10 4 0")
+        c.command("aarch64 mcr 15 0 7 5 4 0")
+        actual = int(c.command("aarch64 mrc 15 0 1 0 0"), 0)
+        if actual != desired:
+            raise WriterError(f"CPU preparation SCTLR readback {actual:#010x}, expected {desired:#010x}")
+        return actual
+
+    def start(self, image):
+        c = self.connection
+        c.command("targets rzt2m.cpu0")
+        c.command("halt")
+        cpsr = int(c.command("dict get [get_reg cpsr] cpsr"), 0)
+        if cpsr & 0x1f != 0x13:
+            raise WriterError("CPU0 must already be in SVC mode; no EL2/Hyp transition is implemented")
+        sctlr = int(c.command("aarch64 mrc 15 0 1 0 0"), 0)
+        if sctlr & ((1 << 0) | (1 << 2) | (1 << 12)):
+            raise WriterError(f"CPU0 SCTLR={sctlr:#010x}: M/C/I must be clear before download; disable MPU/caches using a verified board setup")
+        # FSP startup_core.c configures IMP_BTCMREGIONR with c9,c1,1,
+        # base 0x00100000 and both EL access-enable bits set.
+        btcm = int(c.command("aarch64 mrc 15 0 9 1 1"), 0)
+        if btcm & 0xffffe000 != 0x00100000 or btcm & 3 != 3:
+            raise WriterError("CPU0 BTCM must be at 0x00100000 with EL access enabled")
+        if not image or len(image) > 0x0010C000 - IMAGE:
+            raise WriterError("writer binary is empty or overlaps the reserved stack")
+        c.write(IMAGE, image)
+        # Erase an earlier session's signature before executing startup.
+        c.write(MAILBOX, bytes(64))
+        c.command("reg cpsr 0xd3")
+        c.command(f"resume {IMAGE:#x}")
+        deadline = time.monotonic() + self.timeout
+        while True:
+            time.sleep(0.01)
+            c.command("halt")
+            words = c.words(MAILBOX, 16)
+            if words[:2] == [MAGIC, 1] and words[3] == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise WriterError("RAM writer startup timeout; CPU0 left halted")
+            c.command("resume")
+        self.request(1, 0, 0)
+
+    def request(self, command, offset, length, data=None):
+        c = self.connection
+        if data is not None:
+            if len(data) != length or length > CHUNK:
+                raise WriterError("invalid staging buffer length")
+            c.write(BUFFER, data)
+        # Writer is halted, so publish parameters before BUSY atomically.
+        words = [command, BUSY, offset, length]
+        c.command(f"write_memory {MAILBOX + 8:#x} 32 {{" + " ".join(str(v) for v in words) + "}")
+        c.command("resume")
+        deadline = time.monotonic() + self.timeout
+        while True:
+            time.sleep(0.01)
+            c.command("halt")
+            result = c.words(MAILBOX, 16)
+            if result[:2] != [MAGIC, 1]:
+                raise WriterError("RAM writer mailbox identity changed")
+            status = result[3]
+            if status == DONE:
+                return result
+            if status != BUSY:
+                raise WriterError(f"RAM writer status {status:#x}, detail {result[7]:#x}, JEDEC {result[6]:06x}")
+            if time.monotonic() >= deadline:
+                raise WriterError("RAM writer operation timeout; CPU0 left halted")
+            c.command("resume")
+
+    def transfer(self, operation, offset, data=None, length=None):
+        length = len(data) if data is not None else length
+        offset = flash_range(offset, length)
+        result = bytearray()
+        for pos in range(0, length, CHUNK):
+            count = min(CHUNK, length - pos)
+            block = None if data is None else data[pos:pos + count]
+            self.request(operation, offset + pos, count, block)
+            if operation == 5:
+                result.extend(self.connection.read(BUFFER, count))
+        return bytes(result)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="localhost")
+    parser.add_argument("--port", type=int, default=6666)
+    parser.add_argument("--writer", type=pathlib.Path, help="RAM writer .bin (not an application image)")
+    parser.add_argument("--timeout", type=float, default=30, help="per-request timeout in seconds")
+    parser.add_argument("--exclusive-board", action="store_true", required=True,
+                        help="confirm CPU1/DMA are quiescent and CPU0 TCM is enabled; interrupted firmware will be replaced")
+    subs = parser.add_subparsers(dest="operation", required=True)
+    subs.add_parser("probe")
+    subs.add_parser("prepare-cpu", help="prepare CPU0 via CP15 only; restart OpenOCD afterwards")
+    for name in ("erase", "read", "program", "verify"):
+        sub = subs.add_parser(name)
+        sub.add_argument("--offset", type=number, required=True, help="flash offset or mapped address")
+        if name in ("erase", "read"):
+            sub.add_argument("--length", type=number, required=True)
+        if name in ("read", "program", "verify"):
+            sub.add_argument("file", type=pathlib.Path)
+        if name == "program":
+            sub.add_argument("--erase", action="store_true", help="erase covering sectors first; offset must be 4 KiB aligned, final sector tail is erased")
+    args = parser.parse_args(argv)
+    c = None
+    try:
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise WriterError("timeout must be finite and positive")
+        if args.operation != "prepare-cpu" and args.writer is None:
+            raise WriterError("--writer is required for this operation")
+        image = args.writer.read_bytes() if args.operation != "prepare-cpu" else None
+        payload = args.file.read_bytes() if args.operation in ("program", "verify") else None
+        if args.operation not in ("probe", "prepare-cpu"):
+            length = len(payload) if payload is not None else args.length
+            offset = flash_range(args.offset, length)
+            if args.operation == "erase" and (offset % CHUNK or length % CHUNK):
+                raise WriterError("erase offset and length must be 4 KiB aligned")
+            if args.operation == "program" and args.erase and offset % CHUNK:
+                raise WriterError("program --erase requires a 4 KiB aligned offset")
+        c = TclConnection(args.host, args.port)
+        writer = Writer(c, args.timeout)
+        if args.operation == "prepare-cpu":
+            actual = writer.prepare_cpu()
+            print(f"CPU0 SCTLR={actual:#010x}; MPU and caches disabled. CPU remains halted.")
+            print("Restart OpenOCD now to refresh its saved SCTLR; then run probe. Do not resume firmware.")
+            return 0
+        writer.start(image)
+        if args.operation == "probe":
+            words = c.words(MAILBOX, 16)
+            print(f"IC21 JEDEC {words[6]:06x}, 64 MiB")
+        elif args.operation == "erase":
+            for pos in range(0, length, CHUNK):
+                writer.request(2, offset + pos, CHUNK)
+        elif args.operation == "read":
+            args.file.write_bytes(writer.transfer(5, offset, length=length))
+        else:
+            if args.operation == "program":
+                if args.erase:
+                    for pos in range(0, length, CHUNK):
+                        writer.request(2, offset + pos, CHUNK)
+                writer.transfer(3, offset, payload)
+            writer.transfer(4, offset, payload)
+        print("OK; CPU0 halted. Power-cycle before normal boot.")
+        return 0
+    except KeyboardInterrupt:
+        print("Interrupted; attempting to halt CPU0.", file=__import__('sys').stderr)
+        return 130
+    except (OSError, ValueError, WriterError) as exc:
+        print(f"ERROR: {exc}", file=__import__('sys').stderr)
+        return 1
+    finally:
+        if c is not None:
+            try:
+                c.command("halt")
+            except (OSError, WriterError):
+                pass
+            c.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
