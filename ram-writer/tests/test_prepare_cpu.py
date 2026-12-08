@@ -154,7 +154,7 @@ class PreparationTests(unittest.TestCase):
         c = CpuConnection(cache_ids={0: geometry(1, 1)})
         out = io.StringIO()
         with patch.object(fw, 'TclConnection', return_value=c), contextlib.redirect_stdout(out):
-            result = fw.main(['--exclusive-board', 'prepare-cpu'])
+            result = fw.main(['--external-openocd', '--exclusive-board', 'prepare-cpu'])
         self.assertEqual(result, 0)
         self.assertTrue(c.closed)
         self.assertIn('restart', out.getvalue().lower())

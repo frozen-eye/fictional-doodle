@@ -95,7 +95,7 @@ class WriterTests(unittest.TestCase):
         for timeout in ("nan", "inf", "-inf", "0", "-1"):
             with self.subTest(timeout=timeout):
                 with patch.object(fw, "TclConnection") as connection:
-                    result = fw.main(["--writer", "/nonexistent", "--exclusive-board",
+                    result = fw.main(["--external-openocd", "--writer", "/nonexistent", "--exclusive-board",
                                       "--timeout=" + timeout, "probe"])
                     self.assertEqual(result, 1)
                     connection.assert_not_called()
@@ -104,7 +104,7 @@ class WriterTests(unittest.TestCase):
         with patch.object(fw.pathlib.Path, "read_bytes", return_value=b"image"), \
              patch.object(fw, "TclConnection") as connection, \
              patch.object(fw.Writer, "start", side_effect=KeyboardInterrupt):
-            result = fw.main(["--writer", "writer.bin", "--exclusive-board", "probe"])
+            result = fw.main(["--external-openocd", "--writer", "writer.bin", "--exclusive-board", "probe"])
             self.assertEqual(result, 130)
             connection.return_value.command.assert_called_with("halt")
             connection.return_value.close.assert_called_once()
